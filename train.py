@@ -46,7 +46,7 @@ sys.path.append("./submodules/Depth-Anything-V2")
 # from lpipsPyTorch import lpips
 import lpips
 from random import randint
-from utils.loss_utils import l1_loss, ssim, l1_plus_loss, L_Smooth, L_Illu, L_Gray, L_Depth_similarity, L_Reflectance_Smooth, L_Depth_Smooth, pearson_depth_loss, L_Reflectance_Consistency, L_Reflectance_Edge, L_Reflectance_Edge_Uplift, L_Reflectance_Highlight, L_Reflectance_LocalContrast, L_Reflectance_HighFreq, L_Residual_Chroma_Boost, L_SG_Energy, L_SG_Sharpness, L_B0_Spatial_Smooth, build_residual_hard_mask
+from utils.loss_utils import l1_loss, ssim, l1_plus_loss, L_Smooth, L_Illu, L_Gray, L_Depth_similarity, L_Reflectance_Smooth, L_Depth_Smooth, pearson_depth_loss, L_Reflectance_Consistency, L_Reflectance_Edge, L_Reflectance_Edge_Uplift, L_Reflectance_Highlight, L_Reflectance_LocalContrast, L_Reflectance_HighFreq, L_Reflectance_ColorBalance, L_Reflectance_Chromaticity, L_Residual_Chroma_Boost, L_SG_Energy, L_SG_Sharpness, L_B0_Spatial_Smooth, build_residual_hard_mask
 from gaussian_renderer import prefilter_voxel, render, network_gui
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
@@ -91,6 +91,42 @@ try:
     FUSED_SSIM_AVAILABLE = True
 except:
     FUSED_SSIM_AVAILABLE = False
+
+
+def gray_to_rgb(image):
+    if image.shape[0] == 1:
+        return image.repeat(3, 1, 1)
+    return image
+
+
+def channel_variance(image):
+    if image.shape[0] <= 1:
+        return torch.tensor(0.0, device=image.device, dtype=image.dtype)
+    return image.var(dim=0, unbiased=False).mean()
+
+
+def green_bias(image):
+    rgb = gray_to_rgb(image)
+    channel_means = rgb.mean(dim=(1, 2))
+    return channel_means[1] - 0.5 * (channel_means[0] + channel_means[2])
+
+
+def channel_means(image):
+    rgb = gray_to_rgb(image)
+    return rgb.mean(dim=(1, 2))
+
+
+def channel_spread(image):
+    means = channel_means(image)
+    return means.max() - means.min()
+
+
+def safe_vis_gray(image):
+    rgb = gray_to_rgb(image)
+    max_val = rgb.max().detach()
+    if max_val.item() > 0:
+        return torch.clamp(rgb / (max_val + 1e-6), 0.0, 1.0)
+    return torch.zeros_like(rgb)
 
 
 def depth_piror_Model():
@@ -387,6 +423,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
 
         t1 = time.time()
         reflectance_image, illumination_image, illumination_enhanced_image, depth_image, viewspace_point_tensor, visibility_filter, offset_selection_mask, radii, scaling, opacity= render_pkg["render_reflectance"], render_pkg["render_illumination"], render_pkg["render_illumination_enhanced"], render_pkg["render_depth"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["selection_mask"], render_pkg["radii"], render_pkg["scaling"], render_pkg["neural_opacity"]
+        illumination_enhanced_rgb = gray_to_rgb(illumination_enhanced_image)
         
         
 
@@ -403,6 +440,19 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         residual_hardmask_coverage = torch.tensor(0.0, device=gt_image.device)
         residual_error_mask_coverage = torch.tensor(0.0, device=gt_image.device)
         residual_highlight_mask_coverage = torch.tensor(0.0, device=gt_image.device)
+        scaling_residual = None
+        residual_available = torch.tensor(0.0, device=gt_image.device)
+        residual_raw_mean_before_mask = torch.tensor(0.0, device=gt_image.device)
+        residual_nonzero_before_mask = torch.tensor(0.0, device=gt_image.device)
+        residual_nonzero_after_mask = torch.tensor(0.0, device=gt_image.device)
+        residual_opacity_count = torch.tensor(0.0, device=gt_image.device)
+        residual_opacity_mean = torch.tensor(0.0, device=gt_image.device)
+        residual_xyz_count = torch.tensor(0.0, device=gt_image.device)
+        residual_debug = render_pkg.get("residual_debug", {})
+        if residual_debug:
+            residual_opacity_count = torch.tensor(residual_debug.get("residual_opacity_count", 0.0), device=gt_image.device)
+            residual_opacity_mean = torch.tensor(residual_debug.get("residual_opacity_mean", 0.0), device=gt_image.device)
+            residual_xyz_count = torch.tensor(residual_debug.get("residual_xyz_count", 0.0), device=gt_image.device)
 
         if mode == "warmup":
             residual_image = torch.zeros_like(gt_image)
@@ -410,8 +460,11 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
             image_tmp = base_image
         else:
             if "render_residual" in render_pkg:
+                residual_available = torch.tensor(1.0, device=gt_image.device)
                 scaling_residual = render_pkg["scaling_residual"]
                 residual_image = render_pkg["render_residual"]
+                residual_raw_mean_before_mask = residual_image.abs().mean()
+                residual_nonzero_before_mask = (residual_image.abs() > 1e-8).float().mean()
                 if residual_active:
                     residual_hard_mask, residual_error_mask_coverage, residual_highlight_mask_coverage = build_residual_hard_mask(
                         base_image,
@@ -423,6 +476,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                     residual_image_for_loss = residual_image * residual_mix_weight * residual_hard_mask
                 else:
                     residual_image_for_loss = torch.zeros_like(residual_image)
+                residual_nonzero_after_mask = (residual_image_for_loss.abs() > 1e-8).float().mean()
                 image_tmp = torch.clamp(base_image + residual_image_for_loss, 0.0, 1.0)
             else:
                 residual_image = torch.zeros_like(gt_image)
@@ -453,13 +507,26 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         L_reflectance_contrast = L_Reflectance_LocalContrast(reflectance_image, gt_image)
         L_reflectance_highfreq = L_Reflectance_HighFreq(reflectance_image, gt_image)
         L_reflectance_highlight = L_Reflectance_Highlight(reflectance_image)
+        L_reflectance_color_balance = L_Reflectance_ColorBalance(
+            reflectance_image,
+            green_margin=dataset.reflectance_green_bias_margin,
+        )
+        L_reflectance_chromaticity = L_Reflectance_Chromaticity(reflectance_image, gt_image)
         L_b0_spatial_smooth = L_B0_Spatial_Smooth(gaussians._base_log_reflectance, gaussians.get_anchor)
         L_reflectance_detail = torch.mean(torch.abs(torch.tanh(gaussians._reflectance_offset_delta)))
         L_reflectance_decoder = gaussians._last_reflectance_decoder_mean
+        L_reflectance_luma_decoder = gaussians._last_reflectance_luma_mean
         L_residual_reg = torch.tensor(0.0, device=gt_image.device)
         residual_chroma_mean = torch.tensor(0.0, device=gt_image.device)
         L_residual_chroma_boost = torch.tensor(0.0, device=gt_image.device)
         enhancement_guidance_weight = 0.0
+        reflectance_channel_means = reflectance_image.mean(dim=(1, 2))
+        enhanced_channel_means = channel_means(illumination_enhanced_rgb * reflectance_image)
+        reflectance_green_bias_mean = green_bias(reflectance_image)
+        enhanced_green_bias_mean = green_bias(illumination_enhanced_rgb * reflectance_image)
+        reflectance_channel_spread = channel_spread(reflectance_image)
+        enhanced_channel_spread = channel_spread(illumination_enhanced_rgb * reflectance_image)
+        enhancement_channel_var = channel_variance(illumination_enhanced_image)
 
         if torch.isnan(scaling_reg) or torch.isinf(scaling_reg):
             print("Warning: scaling_reg is nan or inf")
@@ -475,8 +542,10 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
             loss += dataset.reflectance_contrast_reg * L_reflectance_contrast
             loss += dataset.reflectance_highfreq_reg * L_reflectance_highfreq
             loss += dataset.highlight_reflectance_reg * L_reflectance_highlight
+            loss += dataset.reflectance_color_balance_reg * L_reflectance_color_balance
+            loss += dataset.reflectance_chroma_reg * L_reflectance_chromaticity
             loss += dataset.reflectance_detail_reg * L_reflectance_detail
-            loss += dataset.reflectance_decoder_reg * L_reflectance_decoder
+            loss += dataset.reflectance_decoder_reg * (L_reflectance_decoder + 0.5 * L_reflectance_luma_decoder)
             loss += dataset.b0_spatial_smooth_reg * L_b0_spatial_smooth
         else:
             loss = (1.0 - opt.lambda_dssim ) * Ll1 + opt.lambda_dssim *  ssim_loss + L_illu + 0.01 * scaling_reg  
@@ -491,21 +560,23 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 loss += dataset.reflectance_contrast_reg * L_reflectance_contrast
                 loss += dataset.reflectance_highfreq_reg * L_reflectance_highfreq
                 loss += dataset.highlight_reflectance_reg * L_reflectance_highlight
+                loss += dataset.reflectance_color_balance_reg * L_reflectance_color_balance
+                loss += dataset.reflectance_chroma_reg * L_reflectance_chromaticity
                 loss += dataset.reflectance_detail_reg * L_reflectance_detail
-                loss += dataset.reflectance_decoder_reg * L_reflectance_decoder
+                loss += dataset.reflectance_decoder_reg * (L_reflectance_decoder + 0.5 * L_reflectance_luma_decoder)
                 loss += dataset.b0_spatial_smooth_reg * L_b0_spatial_smooth
 
             L_diff = 0
             if iteration >= opt.update_from:
                 L_degree = torch.abs((illumination_enhanced_image.mean(0) - torch.clamp(illumination_image.mean(0).detach() * enhance_ratio, 0, 1))).mean() * 0.1 + torch.abs(illumination_enhanced_image.mean() - illumination_image.mean().detach() * enhance_ratio) * 0.02
-                L_smooth_enhancement = L_Smooth(illumination_enhanced_image/enhance_ratio, gt_image, kernel_size=9) * 2e-4
+                L_smooth_enhancement = L_Smooth(illumination_enhanced_rgb/enhance_ratio, gt_image, kernel_size=9) * 2e-4
                 loss += L_degree + L_smooth_enhancement
             if iteration >= opt.update_from * 2:
-                L_diff = torch.abs(illumination_enhanced_image * reflectance_image.detach() - refined_image_dict[viewpoint_cam.uid].cuda()).mean()
+                L_diff = torch.abs(illumination_enhanced_rgb * reflectance_image.detach() - refined_image_dict[viewpoint_cam.uid].cuda()).mean()
                 guidance_progress = min(1.0, max(0.0, float(iteration - opt.update_from * 2) / float(max(1, opt.iterations - opt.update_from * 2))))
                 enhancement_guidance_weight = 1.0 - 0.9 * guidance_progress
                 loss += enhancement_guidance_weight * L_diff
-            if dataset.use_residual and residual_active:
+            if dataset.use_residual and residual_active and scaling_residual is not None:
                 scaling_residual_reg = scaling_residual.prod(dim=1).mean()
                 L_residual_reg = torch.mean(torch.abs(residual_image_for_loss)) * weight_scheduler(iteration)
                 L_residual_chroma_boost = L_Residual_Chroma_Boost(residual_image_for_loss, reflectance_image)
@@ -534,9 +605,30 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                            'reflectance_contrast_mean': L_reflectance_contrast,
                            'reflectance_highfreq_mean': L_reflectance_highfreq,
                            'reflectance_highlight_mean': L_reflectance_highlight,
+                           'reflectance_color_balance_mean': L_reflectance_color_balance,
+                           'reflectance_chroma_mean': L_reflectance_chromaticity,
                            'reflectance_detail_mean': L_reflectance_detail,
                            'reflectance_decoder_mean': L_reflectance_decoder,
+                           'reflectance_luma_decoder_mean': L_reflectance_luma_decoder,
+                           'reflectance_channel_mean_r': reflectance_channel_means[0],
+                           'reflectance_channel_mean_g': reflectance_channel_means[1],
+                           'reflectance_channel_mean_b': reflectance_channel_means[2],
+                           'reflectance_green_bias_mean': reflectance_green_bias_mean,
+                           'reflectance_channel_spread': reflectance_channel_spread,
+                           'enhanced_mean_r': enhanced_channel_means[0],
+                           'enhanced_mean_g': enhanced_channel_means[1],
+                           'enhanced_mean_b': enhanced_channel_means[2],
+                           'enhanced_green_bias_mean': enhanced_green_bias_mean,
+                           'enhanced_channel_spread': enhanced_channel_spread,
+                           'enhancement_channel_var': enhancement_channel_var,
                            'residual_mix_weight': residual_mix_weight,
+                           'residual_available': residual_available,
+                           'residual_raw_mean_before_mask': residual_raw_mean_before_mask,
+                           'residual_nonzero_before_mask': residual_nonzero_before_mask,
+                           'residual_nonzero_after_mask': residual_nonzero_after_mask,
+                           'residual_opacity_count': residual_opacity_count,
+                           'residual_opacity_mean': residual_opacity_mean,
+                           'residual_xyz_count': residual_xyz_count,
                            'residual_chroma_boost': L_residual_chroma_boost})
             else:
                 residual_chroma_mean = torch.abs(residual_image_for_loss - residual_image_for_loss.mean(dim=0, keepdim=True)).mean()
@@ -550,9 +642,30 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                            'reflectance_contrast_mean': L_reflectance_contrast,
                            'reflectance_highfreq_mean': L_reflectance_highfreq,
                            'reflectance_highlight_mean': L_reflectance_highlight,
+                           'reflectance_color_balance_mean': L_reflectance_color_balance,
+                           'reflectance_chroma_mean': L_reflectance_chromaticity,
                            'reflectance_detail_mean': L_reflectance_detail,
                            'reflectance_decoder_mean': L_reflectance_decoder,
+                           'reflectance_luma_decoder_mean': L_reflectance_luma_decoder,
+                           'reflectance_channel_mean_r': reflectance_channel_means[0],
+                           'reflectance_channel_mean_g': reflectance_channel_means[1],
+                           'reflectance_channel_mean_b': reflectance_channel_means[2],
+                           'reflectance_green_bias_mean': reflectance_green_bias_mean,
+                           'reflectance_channel_spread': reflectance_channel_spread,
+                           'enhanced_mean_r': enhanced_channel_means[0],
+                           'enhanced_mean_g': enhanced_channel_means[1],
+                           'enhanced_mean_b': enhanced_channel_means[2],
+                           'enhanced_green_bias_mean': enhanced_green_bias_mean,
+                           'enhanced_channel_spread': enhanced_channel_spread,
+                           'enhancement_channel_var': enhancement_channel_var,
                            'residual_mix_weight': residual_mix_weight,
+                           'residual_available': residual_available,
+                           'residual_raw_mean_before_mask': residual_raw_mean_before_mask,
+                           'residual_nonzero_before_mask': residual_nonzero_before_mask,
+                           'residual_nonzero_after_mask': residual_nonzero_after_mask,
+                           'residual_opacity_count': residual_opacity_count,
+                           'residual_opacity_mean': residual_opacity_mean,
+                           'residual_xyz_count': residual_xyz_count,
                            'residual_hardmask_coverage': residual_hardmask_coverage,
                            'residual_error_mask_coverage': residual_error_mask_coverage,
                            'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
@@ -563,8 +676,9 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
             if (iteration - 1) % 600 == 0:
                 gt_image = torch.clamp(gt_image * enhance_ratio, 0.0, 1.0)
                 image = torch.clamp(image_tmp * enhance_ratio, 0.0, 1.0)
-                enhanced_image = torch.clamp(reflectance_image * illumination_image * enhance_ratio, 0.0, 1.0)
+                image_enhanced_vis = torch.clamp(illumination_enhanced_rgb * reflectance_image, 0.0, 1.0)
                 illumination_image = torch.clamp(illumination_image * enhance_ratio, 0.0, 1.0)
+                illumination_enhanced_vis = safe_vis_gray(illumination_enhanced_image)
                 if not dataset.use_residual or mode=="warmup":
                     residual_image = torch.zeros_like(image)
                 residual_scaled = residual_image * enhance_ratio
@@ -578,7 +692,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                     residual_image_vis = residual_abs / (residual_abs_max + 1e-6)
                 else:
                     residual_image_vis = torch.zeros_like(residual_abs)
-                enhanced_image_pil = torchvision.transforms.ToPILImage()(enhanced_image)
+                refined_channel_means = channel_means(refined_image_dict[viewpoint_cam.uid].cuda())
                 
 
                 wandb.log({'loss':loss, 'iteration':iteration,
@@ -590,13 +704,34 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                         'residual_abs_mean_raw': residual_abs.mean(),
                         'residual_abs_mean_used': residual_abs_used.mean(),
                         'residual_abs_mean': residual_abs.mean(),
+                        'residual_available': residual_available,
+                        'residual_raw_mean_before_mask': residual_raw_mean_before_mask,
+                        'residual_nonzero_before_mask': residual_nonzero_before_mask,
+                        'residual_nonzero_after_mask': residual_nonzero_after_mask,
+                        'residual_opacity_count': residual_opacity_count,
+                        'residual_opacity_mean': residual_opacity_mean,
+                        'residual_xyz_count': residual_xyz_count,
                         'reflectance_edge_mean': L_reflectance_edge,
                         'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
                         'reflectance_contrast_mean': L_reflectance_contrast,
                         'reflectance_highfreq_mean': L_reflectance_highfreq,
                         'reflectance_detail_mean': L_reflectance_detail,
                         'reflectance_decoder_mean': L_reflectance_decoder,
+                        'reflectance_luma_decoder_mean': L_reflectance_luma_decoder,
                         'reflectance_highlight_mean': L_reflectance_highlight,
+                        'reflectance_color_balance_mean': L_reflectance_color_balance,
+                        'reflectance_chroma_mean': L_reflectance_chromaticity,
+                        'reflectance_channel_mean_r': reflectance_channel_means[0],
+                        'reflectance_channel_mean_g': reflectance_channel_means[1],
+                        'reflectance_channel_mean_b': reflectance_channel_means[2],
+                        'reflectance_green_bias_mean': reflectance_green_bias_mean,
+                        'reflectance_channel_spread': reflectance_channel_spread,
+                        'enhanced_mean_r': enhanced_channel_means[0],
+                        'enhanced_mean_g': enhanced_channel_means[1],
+                        'enhanced_mean_b': enhanced_channel_means[2],
+                        'enhanced_green_bias_mean': enhanced_green_bias_mean,
+                        'enhanced_channel_spread': enhanced_channel_spread,
+                        'enhancement_channel_var': enhancement_channel_var,
                         'residual_hardmask_coverage': residual_hardmask_coverage,
                         'residual_error_mask_coverage': residual_error_mask_coverage,
                         'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
@@ -606,10 +741,13 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                         'illumination':wandb.Image(torchvision.transforms.ToPILImage()(illumination_image)),
                         'reflectance':wandb.Image(torchvision.transforms.ToPILImage()(reflectance_image)),
                         'depth_piror_image':wandb.Image(torchvision.transforms.ToPILImage()(depth_piror_norm)),
-                        'clear_image':wandb.Image(enhanced_image_pil),
-                        'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image)),
-                        'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image * reflectance_image)),
+                        'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_vis)),
+                        'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(image_enhanced_vis)),
                         'refined_image':wandb.Image(torchvision.transforms.ToPILImage()(refined_image_dict[viewpoint_cam.uid].cuda())),
+                        'refined_image_mean_r': refined_channel_means[0],
+                        'refined_image_mean_g': refined_channel_means[1],
+                        'refined_image_mean_b': refined_channel_means[2],
+                        'refined_image_channel_spread': channel_spread(refined_image_dict[viewpoint_cam.uid].cuda()),
                 })
 
             # debug
@@ -627,13 +765,37 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 print("reflectance_highfreq_mean", L_reflectance_highfreq)
                 print("reflectance_detail_mean", L_reflectance_detail)
                 print("reflectance_decoder_mean", L_reflectance_decoder)
+                print("reflectance_luma_decoder_mean", L_reflectance_luma_decoder)
                 print("reflectance_highlight_mean", L_reflectance_highlight)
+                print("reflectance_color_balance_mean", L_reflectance_color_balance)
+                print("reflectance_chroma_mean", L_reflectance_chromaticity)
+                print("reflectance_channel_mean_r", reflectance_channel_means[0])
+                print("reflectance_channel_mean_g", reflectance_channel_means[1])
+                print("reflectance_channel_mean_b", reflectance_channel_means[2])
+                print("reflectance_green_bias_mean", reflectance_green_bias_mean)
+                print("reflectance_channel_spread", reflectance_channel_spread)
+                print("enhanced_mean_r", enhanced_channel_means[0])
+                print("enhanced_mean_g", enhanced_channel_means[1])
+                print("enhanced_mean_b", enhanced_channel_means[2])
+                print("enhanced_green_bias_mean", enhanced_green_bias_mean)
+                print("enhanced_channel_spread", enhanced_channel_spread)
+                print("enhancement_channel_var", enhancement_channel_var)
+                print("residual_available", residual_available)
+                print("residual_raw_mean_before_mask", residual_raw_mean_before_mask)
+                print("residual_nonzero_before_mask", residual_nonzero_before_mask)
+                print("residual_nonzero_after_mask", residual_nonzero_after_mask)
+                print("residual_opacity_count", residual_opacity_count)
+                print("residual_opacity_mean", residual_opacity_mean)
+                print("residual_xyz_count", residual_xyz_count)
                 print("residual_chroma_mean", residual_chroma_mean)
                 print("residual_mix_weight", residual_mix_weight)
                 print("residual_hardmask_coverage", residual_hardmask_coverage)
                 print("residual_error_mask_coverage", residual_error_mask_coverage)
                 print("residual_highlight_mask_coverage", residual_highlight_mask_coverage)
                 print("residual_chroma_boost", L_residual_chroma_boost)
+                print("refined_image_mean_r", refined_channel_means[0])
+                print("refined_image_mean_g", refined_channel_means[1])
+                print("refined_image_mean_b", refined_channel_means[2])
                 print("image", image.mean())
                 print("gt_image", gt_image.mean())
 

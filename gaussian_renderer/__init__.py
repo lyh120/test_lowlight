@@ -20,6 +20,16 @@ from utils.pose_utils import get_camera_from_tensor, quadmultiply
 from utils.sg_utils import evaluate_spherical_gaussians
 
 
+def _ensure_gray_enhancement(enhancement, n_offsets):
+    if enhancement.shape[-1] == n_offsets:
+        return enhancement
+    if enhancement.shape[-1] == 3 * n_offsets:
+        return enhancement.view(-1, n_offsets, 3).mean(dim=-1)
+    raise RuntimeError(
+        f"Unsupported enhancement width {enhancement.shape[-1]} for n_offsets={n_offsets}"
+    )
+
+
 def _compute_illumination(feat, ob_view, ob_dist, cat_with_dist, cat_without_dist, pc: GaussianModel):
     if pc.illumination_mode == "sg" and pc.use_sg_illumination and pc.sg_illumination_available:
         sg_input = cat_with_dist if pc.add_illumination_dist else cat_without_dist
@@ -58,6 +68,12 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     grid_offsets = pc._offset[visible_mask]
     grid_scaling = pc.get_scaling[visible_mask]
 
+
+    residual_debug = {
+        "residual_opacity_count": 0.0,
+        "residual_opacity_mean": 0.0,
+        "residual_xyz_count": 0.0,
+    }
 
     if pc.use_residual:
         anchor_residual = pc.get_anchor[visible_mask]
@@ -113,6 +129,8 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
         mask_residual = (neural_opacity_residual>0.0)
         mask_residual = mask_residual.view(-1)
         opacity_residual = neural_opacity_residual[mask_residual]
+        residual_debug["residual_opacity_count"] = float(opacity_residual.shape[0])
+        residual_debug["residual_opacity_mean"] = float(opacity_residual.mean().item()) if opacity_residual.numel() > 0 else 0.0
 
     # opacity mask generation
     neural_opacity = neural_opacity.reshape([-1, 1])
@@ -145,6 +163,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
         pc,
     )
     illumination_enhanced = pc.get_enhancement_net(torch.cat([feat.detach(), illumination_feat.detach()], dim=1))
+    illumination_enhanced = _ensure_gray_enhancement(illumination_enhanced, pc.n_offsets)
     if pc.use_residual and pc.appearance_residual_dim>0:
         if pc.add_residual_dist:
             color_residual = pc.get_residual_net(torch.cat([cat_local_view_residual, appearance_residual], dim=1))
@@ -171,7 +190,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     # color = color.reshape([anchor.shape[0]*pc.n_offsets, 3])# [mask] 
     illumination = illumination.reshape([anchor.shape[0]*pc.n_offsets, 1]) # [mask]
     reflectance = reflectance.reshape([anchor.shape[0]*pc.n_offsets, 3]) # [mask]
-    illumination_enhanced = illumination_enhanced.reshape([anchor.shape[0]*pc.n_offsets, 3])
+    illumination_enhanced = illumination_enhanced.reshape([anchor.shape[0]*pc.n_offsets, 1])
 
     
 
@@ -206,7 +225,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     concatenated_all = torch.cat([concatenated_repeated, reflectance, illumination, illumination_enhanced, scale_rot, offsets], dim=-1)
     masked = concatenated_all[mask]
 
-    scaling_repeat, repeat_anchor, reflectance, illumination, illumination_enhanced, scale_rot, offsets = masked.split([6, 3, 3, 1, 3, 7, 3], dim=-1)
+    scaling_repeat, repeat_anchor, reflectance, illumination, illumination_enhanced, scale_rot, offsets = masked.split([6, 3, 3, 1, 1, 7, 3], dim=-1)
     
 
     if pc.use_residual:
@@ -220,6 +239,7 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
         rot_residual = pc.rotation_activation(scale_rot_residual[:, 3:7])
         offsets_residual = offsets_residual * scaling_residual[:,:3]
         xyz_residual = repeat_anchor_residual + offsets_residual
+        residual_debug["residual_xyz_count"] = float(xyz_residual.shape[0])
         # try:
         #     feat_downsampled_residual, _, _ = torch.pca_lowrank(torch.abs(feat_repeated_residual), q=3)
         # except:
@@ -253,9 +273,9 @@ def generate_neural_gaussians(viewpoint_camera, pc : GaussianModel, visible_mask
     # feat_downsampled = feat_repeated.detach()
 
     if is_training:
-        return xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, neural_opacity, mask, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats
+        return xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, neural_opacity, mask, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats, residual_debug
     else:
-        return xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats
+        return xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats, residual_debug
 
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, kernel_size: float, scaling_modifier = 1.0, visible_mask=None, retain_grad=False, camera_pose=None):
     """
@@ -267,9 +287,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # is_enhancing = pc.render_enhancement
         
     if is_training:
-        xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, neural_opacity, mask, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
+        xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, neural_opacity, mask, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats, residual_debug = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
     else:
-        xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
+        xyz, reflectance, illumination, illumination_enhanced, opacity, scaling, rot, xyz_residual, color_residual, scaling_residual, rot_residual, opacity_residual, sg_stats, residual_debug = generate_neural_gaussians(viewpoint_camera, pc, visible_mask, is_training=is_training)
     
     # print("ill_shape:", illumination.shape)
     # print("ref_shape:", reflectance.shape)
@@ -379,13 +399,15 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         rotations = gaussians_rot_trans,
         cov3D_precomp = None)
 
+    illumination_enhanced_rgb = illumination_enhanced.repeat(1, 3)
+
     rendered_illumination_enhanced, _, _= rasterizer(
         # means3D = xyz,
         means3D = means3D.detach(),
         # means2D = screenspace_points,
         means2D = means2D,
         shs = None,
-        colors_precomp = illumination_enhanced,
+        colors_precomp = illumination_enhanced_rgb,
         opacities = opacity,
         scales = scaling,
         # rotations = rot,
@@ -422,7 +444,17 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # rendered_image = rendered_reflectance * rendered_illumination
     # rendered_feat = rendered_combined[6:-3,:,:]
     # rendered_feat_downsampled = rendered_combined[-3:,:,:]
-    if pc.use_residual:
+    if pc.use_residual and xyz_residual is not None and xyz_residual.numel() > 0:
+        residual_finite = (
+            torch.isfinite(xyz_residual).all()
+            and torch.isfinite(color_residual).all()
+            and torch.isfinite(scaling_residual).all()
+            and torch.isfinite(opacity_residual).all()
+            and torch.isfinite(rot_residual).all()
+        )
+        if not residual_finite:
+            rendered_residual = torch.zeros_like(rendered_reflectance)
+        else:
         # raster_settings_residual = GaussianRasterizationSettings_Residual(
         #     image_height=int(viewpoint_camera.image_height),
         #     image_width=int(viewpoint_camera.image_width),
@@ -440,7 +472,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         #     prefiltered=False,
         #     debug=pipe.debug
         # )
-        raster_settings_residual = GaussianRasterizationSettings_Residual(
+            raster_settings_residual = GaussianRasterizationSettings_Residual(
             image_height=int(viewpoint_camera.image_height),
             image_width=int(viewpoint_camera.image_width),
             tanfovx=tanfovx,
@@ -457,22 +489,22 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             prefiltered=False,
             debug=pipe.debug
         )
-        rasterizer_residual = GaussianRasterizer_Residual(raster_settings=raster_settings_residual)
-        screenspace_points_residual = torch.zeros_like(xyz_residual, dtype=pc.get_anchor.dtype, requires_grad=True, device="cuda") + 0
-        gaussians_xyz_residual = xyz_residual
-        gaussians_rot_residual = rot_residual
+            rasterizer_residual = GaussianRasterizer_Residual(raster_settings=raster_settings_residual)
+            screenspace_points_residual = torch.zeros_like(xyz_residual, dtype=pc.get_anchor.dtype, requires_grad=True, device="cuda") + 0
+            gaussians_xyz_residual = xyz_residual
+            gaussians_rot_residual = rot_residual
 
-        xyz_ones_residual = torch.ones(gaussians_xyz_residual.shape[0], 1).cuda().float()
-        xyz_homo_residual = torch.cat((gaussians_xyz_residual, xyz_ones_residual), dim=1)
-        gaussians_xyz_residual_trans = (rel_w2c @ xyz_homo_residual.T).T[:, :3]
-        gaussians_rot_residual_trans = quadmultiply(camera_pose[:4], gaussians_rot_residual)
+            xyz_ones_residual = torch.ones(gaussians_xyz_residual.shape[0], 1).cuda().float()
+            xyz_homo_residual = torch.cat((gaussians_xyz_residual, xyz_ones_residual), dim=1)
+            gaussians_xyz_residual_trans = (rel_w2c @ xyz_homo_residual.T).T[:, :3]
+            gaussians_rot_residual_trans = quadmultiply(camera_pose[:4], gaussians_rot_residual)
 
-        means3D_residual = gaussians_xyz_residual_trans
-        means2D_residual = screenspace_points_residual
+            means3D_residual = gaussians_xyz_residual_trans
+            means2D_residual = screenspace_points_residual
         # input_concated_residual = torch.cat([color_residual, torch.zeros(color_residual.shape[0], input_concated.shape[1]-color_residual.shape[1]-feat_downsampled_residual.shape[1]).cuda().detach(), feat_downsampled_residual.detach()], dim=1)
         # print("reflectance:", reflectance.mean(), "color_residual:", color_residual.mean())
        
-        rendered_residual,_ = rasterizer_residual(
+            rendered_residual,_ = rasterizer_residual(
             # means3D = xyz_residual,
             # means2D = screenspace_points_residual,
             means3D = means3D_residual,
@@ -484,6 +516,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
             rotations = gaussians_rot_residual_trans,
             # rotations = rot_residual,
             cov3D_precomp = None)
+    else:
+        rendered_residual = torch.zeros_like(rendered_reflectance)
         
         # rendered_feat_downsampled_residual,_ = rasterizer_residual(
         #     means3D = means3D_residual,
@@ -500,43 +534,6 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         # rendered_feat_downsampled_residual = rendered_combined_residual[6:-3,:,:]
         # print("rendered_reflectance:", rendered_reflectance.mean(), "rendered_residual:", rendered_residual.mean())
         # import pdb; pdb.set_trace()
-        if is_training:
-            return {"render": rendered_reflectance * rendered_illumination,
-                    "render_reflectance":rendered_reflectance,
-                    "render_illumination":rendered_illumination,
-                    "render_illumination_enhanced":rendered_illumination_enhanced,
-                    "render_depth":depth_map,
-                    # "render_depth_variance":depth_variance_map,
-                    "render_residual":rendered_residual * 0.1 ,
-                    # "render_feat":rendered_feat,
-                    # "render_feat_downsampled":rendered_feat_downsampled,
-                    # "render_feat_downsampled_residual":rendered_feat_downsampled_residual,
-                    "viewspace_points": screenspace_points,
-                    "visibility_filter" : radii > 0,
-                    "radii": radii,
-                    "selection_mask": mask,
-                    "neural_opacity": neural_opacity,
-                    "scaling": scaling,
-                    "scaling_residual":scaling_residual,
-                    "sg_stats": sg_stats,
-                    }
-        else:
-            return {"render": rendered_reflectance * rendered_illumination,
-                    "render_reflectance":rendered_reflectance,
-                    "render_illumination":rendered_illumination,
-                    "render_illumination_enhanced":rendered_illumination_enhanced,
-                    "render_residual":rendered_residual * 0.1 ,
-                    "render_depth":depth_map,
-                    # "render_depth_variance":depth_variance_map,
-                    # "render_residual":rendered_residual,
-                    # "render_feat":rendered_feat,
-                    # "render_feat_downsampled":rendered_feat_downsampled,
-                    # "render_feat_downsampled_residual":rendered_feat_downsampled_residual,
-                    "viewspace_points": screenspace_points,
-                    "visibility_filter" : radii > 0,
-                    "radii": radii,
-                    "sg_stats": sg_stats,
-                    }
 
     # rendered_image, radii, depth_map = rasterizer(
     #     # means3D = xyz,
@@ -641,7 +638,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                 "render_illumination_enhanced":rendered_illumination_enhanced,
                 "render_depth":depth_map,
                 # "render_depth_variance":depth_variance_map,
-                # "render_residual":rendered_residual
+                "render_residual":rendered_residual * 0.1,
                 # "render_feat":rendered_feat,
                 # "render_feat_downsampled":rendered_feat_downsampled,
                 "viewspace_points": screenspace_points,
@@ -650,7 +647,9 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                 "selection_mask": mask,
                 "neural_opacity": neural_opacity,
                 "scaling": scaling,
+                "scaling_residual": scaling_residual,
                 "sg_stats": sg_stats,
+                "residual_debug": residual_debug,
                 }
     else:
         return {"render": rendered_reflectance * rendered_illumination,
@@ -659,13 +658,14 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                 "render_illumination_enhanced":rendered_illumination_enhanced,
                 "render_depth":depth_map,
                 # "render_depth_variance":depth_variance_map,
-                # "render_residual":rendered_residual,
+                "render_residual":rendered_residual * 0.1,
                 # "render_feat":rendered_feat,
                 # "render_feat_downsampled":rendered_feat_downsampled,
                 "viewspace_points": screenspace_points,
                 "visibility_filter" : radii > 0,
                 "radii": radii,
                 "sg_stats": sg_stats,
+                "residual_debug": residual_debug,
                 }
 
 
@@ -729,6 +729,7 @@ def generate_neural_gaussians_fast(viewpoint_camera, pc : GaussianModel, visible
         pc,
     )
     illumination_enhanced = pc.get_enhancement_net(torch.cat([feat.detach(), illumination_feat.detach()], dim=1))
+    illumination_enhanced = _ensure_gray_enhancement(illumination_enhanced, pc.n_offsets)
 
 
     if pc.legacy_compatibility_mode:
@@ -741,7 +742,7 @@ def generate_neural_gaussians_fast(viewpoint_camera, pc : GaussianModel, visible
     # color = color.reshape([anchor.shape[0]*pc.n_offsets, 3])# [mask] 
     illumination = illumination.reshape([anchor.shape[0]*pc.n_offsets, 1]) # [mask]
     reflectance = reflectance.reshape([anchor.shape[0]*pc.n_offsets, 3]) # [mask]
-    illumination_enhanced = illumination_enhanced.reshape([anchor.shape[0]*pc.n_offsets, 3])
+    illumination_enhanced = illumination_enhanced.reshape([anchor.shape[0]*pc.n_offsets, 1])
 
     
 
@@ -761,7 +762,7 @@ def generate_neural_gaussians_fast(viewpoint_camera, pc : GaussianModel, visible
     concatenated_all = torch.cat([concatenated_repeated, reflectance, illumination, illumination_enhanced, scale_rot, offsets], dim=-1)
     masked = concatenated_all[mask]
 
-    scaling_repeat, repeat_anchor, reflectance, illumination, illumination_enhanced, scale_rot, offsets = masked.split([6, 3, 3, 1, 3, 7, 3], dim=-1)
+    scaling_repeat, repeat_anchor, reflectance, illumination, illumination_enhanced, scale_rot, offsets = masked.split([6, 3, 3, 1, 1, 7, 3], dim=-1)
     
     # post-process cov
     scaling = scaling_repeat[:,3:] * torch.sigmoid(scale_rot[:,:3]) # * (1+torch.sigmoid(repeat_dist))

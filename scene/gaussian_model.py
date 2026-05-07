@@ -120,6 +120,7 @@ class GaussianModel:
         self.legacy_compatibility_mode = illumination_mode == "legacy"
         self.reflectance_detail_scale = 1.1
         self._last_reflectance_decoder_mean = torch.tensor(0.0, device="cuda")
+        self._last_reflectance_luma_mean = torch.tensor(0.0, device="cuda")
         
         ## residual
         self.use_residual = use_residual
@@ -208,6 +209,11 @@ class GaussianModel:
             nn.ReLU(True),
             nn.Linear(feat_dim, 3),
         ).cuda()
+        self.mlp_reflectance_luma_decoder = nn.Sequential(
+            nn.Linear(feat_dim + 3, feat_dim),
+            nn.ReLU(True),
+            nn.Linear(feat_dim, 1),
+        ).cuda()
         self.illumination_dist_dim = 1 if self.add_illumination_dist else 0 # take distant as input or not
         self.mlp_illumination= nn.Sequential(
             nn.Linear(feat_dim// 2+3+self.illumination_dist_dim, feat_dim // 2),
@@ -231,7 +237,7 @@ class GaussianModel:
         self.enhancement_net = nn.Sequential(
                 nn.Linear(feat_dim + 1*self.n_offsets, feat_dim // 2),
                 nn.ReLU(True),
-                nn.Linear(feat_dim // 2, 3*self.n_offsets),
+                nn.Linear(feat_dim // 2, 1*self.n_offsets),
                 nn.Sigmoid()
             ).cuda()
 
@@ -244,6 +250,7 @@ class GaussianModel:
         if self.use_sg_illumination:
             self.mlp_sg_illumination.eval()
         self.mlp_reflectance_decoder.eval()
+        self.mlp_reflectance_luma_decoder.eval()
         self.enhancement_net.eval()
         if self.use_residual:
             self.residual_net.eval()
@@ -263,6 +270,7 @@ class GaussianModel:
         if self.use_sg_illumination:
             self.mlp_sg_illumination.train()
         self.mlp_reflectance_decoder.train()
+        self.mlp_reflectance_luma_decoder.train()
         self.enhancement_net.train()
         if self.use_residual:
             self.residual_net.train()
@@ -524,14 +532,45 @@ class GaussianModel:
         reflectance = self.get_reflectance_with_detail[visible_mask]
         feat_repeated = feat.unsqueeze(1).expand(-1, self.n_offsets, -1)
         decoder_input = torch.cat([feat_repeated, offsets], dim=-1).reshape(-1, self.feat_dim + 3)
-        decoder_out = self.mlp_reflectance_decoder(decoder_input).reshape(-1, self.n_offsets, 3)
-        decoder_refine = 1.0 + 0.15 * torch.tanh(decoder_out)
-        self._last_reflectance_decoder_mean = torch.abs(torch.tanh(decoder_out)).mean()
-        return torch.clamp(reflectance * decoder_refine, 1e-3, 1.0)
+        chroma_out = self.mlp_reflectance_decoder(decoder_input).reshape(-1, self.n_offsets, 3)
+        luma_out = self.mlp_reflectance_luma_decoder(decoder_input).reshape(-1, self.n_offsets, 1)
+
+        chroma_centered = chroma_out - chroma_out.mean(dim=-1, keepdim=True)
+        chroma_refine = 1.0 + 0.08 * torch.tanh(chroma_centered)
+        luma_refine = 1.0 + 0.25 * torch.tanh(luma_out)
+
+        self._last_reflectance_decoder_mean = torch.abs(torch.tanh(chroma_centered)).mean()
+        self._last_reflectance_luma_mean = torch.abs(torch.tanh(luma_out)).mean()
+        return torch.clamp(reflectance * luma_refine * chroma_refine, 1e-3, 1.0)
 
     @property
     def get_enhancement_net(self):
         return self.enhancement_net
+
+    def _fold_enhancement_tensor(self, enhancement_tensor):
+        if enhancement_tensor is None:
+            return enhancement_tensor
+        if enhancement_tensor.shape[-1] == self.n_offsets:
+            return enhancement_tensor
+        if enhancement_tensor.shape[-1] == 3 * self.n_offsets:
+            enhancement_tensor = enhancement_tensor.view(-1, self.n_offsets, 3).mean(dim=-1)
+            return enhancement_tensor
+        raise RuntimeError(
+            f"Unsupported enhancement output width {enhancement_tensor.shape[-1]} for n_offsets={self.n_offsets}"
+        )
+
+    def _load_enhancement_state_dict(self, enhancement_state_dict):
+        enhancement_state_dict = dict(enhancement_state_dict)
+        last_weight_key = "2.weight"
+        last_bias_key = "2.bias"
+        expected_out = self.n_offsets
+        if last_weight_key in enhancement_state_dict and enhancement_state_dict[last_weight_key].shape[0] == 3 * expected_out:
+            enhancement_state_dict[last_weight_key] = enhancement_state_dict[last_weight_key].view(
+                expected_out, 3, -1
+            ).mean(dim=1)
+        if last_bias_key in enhancement_state_dict and enhancement_state_dict[last_bias_key].shape[0] == 3 * expected_out:
+            enhancement_state_dict[last_bias_key] = enhancement_state_dict[last_bias_key].view(expected_out, 3).mean(dim=1)
+        self.enhancement_net.load_state_dict(enhancement_state_dict, strict=True)
 
     @property
     def get_illumination_mlp(self):
@@ -861,6 +900,7 @@ class GaussianModel:
                 {'params': [self._base_log_reflectance], 'lr': training_args.b0_lr, "name": "base_log_reflectance"},
                 {'params': [self._reflectance_offset_delta], 'lr': training_args.reflectance_offset_lr, "name": "reflectance_offset_delta"},
                 {'params': self.mlp_reflectance_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_decoder"},
+                {'params': self.mlp_reflectance_luma_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_luma_decoder"},
                 {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
                 {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
                 {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
@@ -880,6 +920,7 @@ class GaussianModel:
                 {'params': [self._base_log_reflectance], 'lr': training_args.b0_lr, "name": "base_log_reflectance"},
                 {'params': [self._reflectance_offset_delta], 'lr': training_args.reflectance_offset_lr, "name": "reflectance_offset_delta"},
                 {'params': self.mlp_reflectance_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_decoder"},
+                {'params': self.mlp_reflectance_luma_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_luma_decoder"},
                 {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
                 {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
                 {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
@@ -898,6 +939,7 @@ class GaussianModel:
                 {'params': [self._base_log_reflectance], 'lr': training_args.b0_lr, "name": "base_log_reflectance"},
                 {'params': [self._reflectance_offset_delta], 'lr': training_args.reflectance_offset_lr, "name": "reflectance_offset_delta"},
                 {'params': self.mlp_reflectance_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_decoder"},
+                {'params': self.mlp_reflectance_luma_decoder.parameters(), 'lr': training_args.reflectance_decoder_lr, "name": "mlp_reflectance_luma_decoder"},
                 {'params': [self._opacity], 'lr': training_args.opacity_lr, "name": "opacity"},
                 {'params': [self._scaling], 'lr': training_args.scaling_lr, "name": "scaling"},
                 {'params': [self._rotation], 'lr': training_args.rotation_lr, "name": "rotation"},
@@ -1028,6 +1070,9 @@ class GaussianModel:
             if param_group["name"] == "mlp_reflectance_decoder":
                 lr = self.reflectance_decoder_scheduler_args(iteration)
                 param_group['lr'] = lr
+            if param_group["name"] == "mlp_reflectance_luma_decoder":
+                lr = self.reflectance_decoder_scheduler_args(iteration)
+                param_group['lr'] = lr
             if self.use_feat_bank and param_group["name"] == "mlp_featurebank":
                 lr = self.mlp_featurebank_scheduler_args(iteration)
                 param_group['lr'] = lr
@@ -1053,7 +1098,7 @@ class GaussianModel:
 
     def freeze(self):
         for param_group in self.optimizer.param_groups:
-            if param_group["name"] != "enhancement_net" and param_group["name"] != "base_log_reflectance" and param_group["name"] != "reflectance_offset_delta" and param_group["name"] != "mlp_reflectance_decoder":
+            if param_group["name"] != "enhancement_net" and param_group["name"] != "base_log_reflectance" and param_group["name"] != "reflectance_offset_delta" and param_group["name"] != "mlp_reflectance_decoder" and param_group["name"] != "mlp_reflectance_luma_decoder":
                 param_group['lr'] = 0
 
                 
@@ -1578,6 +1623,11 @@ class GaussianModel:
             reflectance_decoder.save(os.path.join(path, 'reflectance_decoder.pt'))
             self.mlp_reflectance_decoder.train()
 
+            self.mlp_reflectance_luma_decoder.eval()
+            reflectance_luma_decoder = torch.jit.trace(self.mlp_reflectance_luma_decoder, (torch.rand(1, self.feat_dim + 3).cuda()))
+            reflectance_luma_decoder.save(os.path.join(path, 'reflectance_luma_decoder.pt'))
+            self.mlp_reflectance_luma_decoder.train()
+
             self.enhancement_net.eval()
             enhancement_net = torch.jit.trace(self.enhancement_net, (torch.rand(1, self.feat_dim + self.n_offsets).cuda()))
             enhancement_net.save(os.path.join(path, 'enhancement_net.pt'))
@@ -1618,6 +1668,7 @@ class GaussianModel:
                     'cov_mlp': self.mlp_cov.state_dict(),
                     'sg_illumination_mlp': self.mlp_sg_illumination.state_dict(),
                     'reflectance_decoder': self.mlp_reflectance_decoder.state_dict(),
+                    'reflectance_luma_decoder': self.mlp_reflectance_luma_decoder.state_dict(),
                     'enhancement_net': self.enhancement_net.state_dict(),
                     'residual_net': self.residual_net.state_dict(),
                     'cov_residual_mlp': self.mlp_cov_residual.state_dict(),
@@ -1636,6 +1687,7 @@ class GaussianModel:
                     'cov_mlp': self.mlp_cov.state_dict(),
                     'sg_illumination_mlp': self.mlp_sg_illumination.state_dict(),
                     'reflectance_decoder': self.mlp_reflectance_decoder.state_dict(),
+                    'reflectance_luma_decoder': self.mlp_reflectance_luma_decoder.state_dict(),
                     'enhancement_net': self.enhancement_net.state_dict(),
                     'residual_net': self.residual_net.state_dict(),
                     'cov_residual_mlp': self.mlp_cov_residual.state_dict(),
@@ -1653,6 +1705,7 @@ class GaussianModel:
                     'cov_mlp': self.mlp_cov.state_dict(),
                     'sg_illumination_mlp': self.mlp_sg_illumination.state_dict(),
                     'reflectance_decoder': self.mlp_reflectance_decoder.state_dict(),
+                    'reflectance_luma_decoder': self.mlp_reflectance_luma_decoder.state_dict(),
                     'enhancement_net': self.enhancement_net.state_dict(),
                     'residual_net': self.residual_net.state_dict(),
                     'cov_residual_mlp': self.mlp_cov_residual.state_dict(),
@@ -1675,6 +1728,7 @@ class GaussianModel:
             legacy_reflectance_path = os.path.join(path, 'reflectance_mlp.pt')
             legacy_illumination_path = os.path.join(path, 'illumination_mlp.pt')
             reflectance_decoder_path = os.path.join(path, 'reflectance_decoder.pt')
+            reflectance_luma_decoder_path = os.path.join(path, 'reflectance_luma_decoder.pt')
             if self.use_sg_illumination and os.path.exists(sg_path):
                 self.mlp_sg_illumination = torch.jit.load(sg_path).cuda()
                 self.sg_illumination_available = True
@@ -1689,6 +1743,8 @@ class GaussianModel:
                 self.mlp_reflectance = torch.jit.load(legacy_reflectance_path).cuda()
             if os.path.exists(reflectance_decoder_path):
                 self.mlp_reflectance_decoder = torch.jit.load(reflectance_decoder_path).cuda()
+            if os.path.exists(reflectance_luma_decoder_path):
+                self.mlp_reflectance_luma_decoder = torch.jit.load(reflectance_luma_decoder_path).cuda()
             if self.legacy_compatibility_mode and os.path.exists(legacy_illumination_path):
                 self.mlp_illumination = torch.jit.load(legacy_illumination_path).cuda()
             self.enhancement_net = torch.jit.load(os.path.join(path, 'enhancement_net.pt')).cuda()
@@ -1718,9 +1774,11 @@ class GaussianModel:
                 self.mlp_reflectance.load_state_dict(checkpoint['reflectance_mlp'])
             if 'reflectance_decoder' in checkpoint:
                 self.mlp_reflectance_decoder.load_state_dict(checkpoint['reflectance_decoder'])
+            if 'reflectance_luma_decoder' in checkpoint:
+                self.mlp_reflectance_luma_decoder.load_state_dict(checkpoint['reflectance_luma_decoder'])
             if self.legacy_compatibility_mode and 'illumination_mlp' in checkpoint:
                 self.mlp_illumination.load_state_dict(checkpoint['illumination_mlp'])
-            self.enhancement_net.load_state_dict(checkpoint['enhancement_net'])
+            self._load_enhancement_state_dict(checkpoint['enhancement_net'])
             if self.use_residual:
                 self.residual_net.load_state_dict(checkpoint['residual_net'])
                 self.mlp_cov_residual.load_state_dict(checkpoint['cov_residual_mlp'])

@@ -200,6 +200,46 @@ def L_Reflectance_Highlight(reflectance_image, threshold=0.6):
     return (chroma * bright_mask).mean()
 
 
+def L_Reflectance_ColorBalance(
+    reflectance_image,
+    green_margin=0.01,
+    balance_weight=0.5,
+    midtone_low=0.1,
+    midtone_high=0.9,
+):
+    """Suppress systematic channel drift in reflectance without forcing a strict gray-world solution."""
+    value = reflectance_image.mean(dim=0, keepdim=True)
+    midtone_mask = ((value >= midtone_low) & (value <= midtone_high)).float()
+    if midtone_mask.mean().item() < 1e-4:
+        midtone_mask = torch.ones_like(value)
+
+    mask_sum = midtone_mask.sum().clamp_min(1.0)
+    channel_means = (reflectance_image * midtone_mask).sum(dim=(1, 2)) / mask_sum
+    mean_r, mean_g, mean_b = channel_means.unbind()
+
+    green_center = 0.5 * (mean_r + mean_b)
+    green_bias = F.relu(torch.abs(mean_g - green_center) - green_margin)
+
+    neutral_center = channel_means.mean()
+    channel_balance = torch.mean(torch.abs(channel_means - neutral_center))
+    channel_spread = channel_means.max() - channel_means.min()
+    return green_bias + balance_weight * (channel_balance + 0.5 * channel_spread)
+
+
+def L_Reflectance_Chromaticity(reflectance_image, gt_image, low_threshold=0.05, high_threshold=0.85):
+    """Keep reflectance chromaticity close to the observed image on valid midtone regions."""
+    gt_image = gt_image.detach()
+    gt_luma = 0.299 * gt_image[0:1] + 0.587 * gt_image[1:2] + 0.114 * gt_image[2:3]
+    valid_mask = ((gt_luma >= low_threshold) & (gt_luma <= high_threshold)).float()
+    if valid_mask.mean().item() < 1e-4:
+        valid_mask = torch.ones_like(gt_luma)
+
+    reflectance_chroma = reflectance_image / reflectance_image.sum(dim=0, keepdim=True).clamp_min(1e-4)
+    gt_chroma = gt_image / gt_image.sum(dim=0, keepdim=True).clamp_min(1e-4)
+    chroma_diff = torch.abs(reflectance_chroma - gt_chroma) * valid_mask
+    return chroma_diff.mean()
+
+
 def L_Reflectance_Edge(reflectance_image, gt_image, threshold=0.03):
     """Encourage reflectance edges to keep image structure without matching color highlights."""
     gt_image = gt_image.detach()

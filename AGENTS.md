@@ -355,3 +355,64 @@ python render.py -m /home/liuyuhao/ll_further/LL-Gaussian-sg/outputs/chair_sg_ex
 - `train.py`：enhancement 第一项的衰减曲线从尾值 `0.3` 调低到 `0.1`，进一步减少 StableSR 伪 GT 对 reflectance 的长期拖软。
 - `scene/gaussian_model.py`：将 reflectance decoder refinement 缩放从 `0.25` 下调到 `0.15`，把 decoder 从大幅补偿器收紧为局部微调器，避免 decoder 饱和却不产出有效结构。
 - `arguments/__init__.py`：新增 `reflectance_highfreq_reg=3e-3`、`residual_higherror_percentile=0.8`、`residual_highlight_percentile=0.9`，并将 `reflectance_decoder_lr` 从 `0.004` 下调到 `0.002`、`reflectance_decoder_reg` 从 `1e-5` 上调到 `2e-5`，同步写入兼容回填默认值。
+
+### 2026-05-04 fix12 无真实亮 GT 条件下的清晰度与增强稳定提升
+
+- `utils/loss_utils.py`：新增 `L_Reflectance_MultiScaleStructure(...)`，在 1x / 1/2x / 1/4x 三个尺度上用灰度结构做 one-sided 约束，继续提升 reflectance 清晰度但避免单一 Laplacian 假锐化。
+- `utils/loss_utils.py`：新增 `L_Enhanced_LocalContrast(...)` 与 `L_Enhanced_Exposure(...)`，在没有真实亮 GT 的前提下，为增强结果提供结构与曝光自监督。
+- `utils/loss_utils.py`：新增 `build_residual_highlight_mask_from_enhanced(...)`，根据 `enhanced_image` 的高亮、高彩度、高频异常以及与 `base_image` 的差异构造 residual 的亮斑补偿 mask；新增 `L_Residual_HighlightSupport(...)`，只在亮斑 mask 内允许 residual 持有适度彩度和高频。
+- `train.py`：reflectance 结构监督升级为 edge uplift + local contrast + highfreq + multi-scale structure 的组合；新增 `reflectance_multiscale_mean` 日志。
+- `train.py`：增强分支不再只依赖 StableSR 伪监督，新增 `enhanced_structure_mean` 与 `enhanced_exposure_mean` 两条自监督日志；`L_diff` 继续只作用于 `illumination_enhanced * reflectance.detach()`。
+- `train.py`：residual mask 改为 `error_mask + highlight_mask_from_enhanced` 的并集，并新增 `residual_highlight_support` 日志，用于检查 residual 是否开始真正接管高亮异常局部区域。
+- `arguments/__init__.py`：新增 `reflectance_multiscale_reg=2e-3`、`enhanced_structure_reg=7e-4`、`enhanced_exposure_reg=5e-4`、`residual_highlight_support_reg=2e-4`、`residual_highlight_brightness_threshold=0.65`，并同步补入兼容回填默认值。
+
+### 2026-05-06 Neural Tone-mapping ȥ������
+
+- scene/gaussian_model.py���� enhancement_net ����� 3*n_offsets ��Ϊ 1*n_offsets���ջص��Ҷ�������ǿ���塣
+- gaussian_renderer/__init__.py��ͳһ�� enhancement �������Ϊ�Ҷ�ͼ�������ݾ� checkpoint �� 3 ͨ�� enhancement ����Զ���������ȡ�
+- utils/loss_utils.py������ rgb_to_luma_tensor��repeat_gray_to_rgb��L_Enhancement_ColorConsistency��
+- 	rain.py��StableSR α GT �ල�ĳ���������ʧ������ enhancement ��ɫ�����־����ǿͼͳһ��Ϊ reflectance * gray_enhancement��
+- 	rain.py��diffusion prior ����Ŀ¼���� colorfix_type ��׺������� adain ����������á�
+- configs/config.gin��Ĭ�� colorfix_type �� adain ��Ϊ wavelet�����ȼ�������ƫ��/ƫ��Ư�ơ�
+
+### 2026-05-06 Reflectance Green-Bias Fix (No StableSR Changes)
+
+- `utils/loss_utils.py`: added `L_Reflectance_ColorBalance(...)` to penalize systematic green bias in reflectance with a mild channel-balance term.
+- `arguments/__init__.py`: added `reflectance_color_balance_reg` and `reflectance_green_bias_margin`, plus compatibility backfill defaults.
+- `scene/gaussian_model.py`: changed `enhancement_net` to grayscale output and added compatibility loading that folds legacy RGB enhancement checkpoints into grayscale weights.
+- `gaussian_renderer/__init__.py`: normalized enhancement outputs to grayscale semantics and automatically averages legacy 3-channel enhancement outputs at render time.
+- `train.py`: added `reflectance_color_balance_mean`, `reflectance_channel_mean_r/g/b`, `reflectance_green_bias_mean`, `enhanced_green_bias_mean`, and `enhancement_channel_var` diagnostics.
+- `train.py`: unified enhancement supervision and visualization to use `gray_enhancement * reflectance` instead of RGB enhancement colors.
+### 2026-05-06 Clear Image Semantics and Residual Diagnostics
+
+- `train.py`: split visualization semantics into `base_image_vis`, `scaled_base_image`, and `image_enhanced`, so the old `clear_image` no longer hides which branch actually carries the color cast.
+- `train.py`: added RGB mean and channel-spread diagnostics for reflectance, enhanced image, scaled base image, and refined pseudo-GT.
+- `train.py`: added residual state diagnostics including `residual_available`, `residual_raw_mean_before_mask`, `residual_nonzero_before_mask`, and `residual_nonzero_after_mask`.
+- `gaussian_renderer/__init__.py`: added residual forward diagnostics (`residual_opacity_count`, `residual_opacity_mean`, `residual_xyz_count`) and returned them through `render_pkg`.
+- `train.py`: logs now explicitly distinguish whether residual failed to render at all or rendered but got zeroed by the hard mask.
+### 2026-05-06 illumination_enhanced Visualization and Residual Return Fix
+
+- `train.py`: changed `illumination_enhanced` wandb visualization from `gray * enhance_ratio` clamped-white display to normalized raw gray-map visualization via `safe_vis_gray(...)`.
+- `train.py`: corrected `base_image_vis` to display unclamped base reconstruction semantics instead of the same boosted image as `scaled_base_image`.
+- `gaussian_renderer/__init__.py`: fixed `render()` return flow so `render_residual` is returned in the main training/inference dictionaries even when residual forward rendering succeeds.
+- `gaussian_renderer/__init__.py`: `scaling_residual` now travels with the same return path as `render_residual`, so residual activation in training is no longer silently skipped by a bad return branch.
+### 2026-05-07 Base Visualization Fix and Reflectance Color Rebalance
+
+- `train.py`: added `safe_vis_color(...)` and changed `base_image_vis` to a normalized structure visualization instead of directly logging the raw low-light `R * L` image, which often looked black.
+- `train.py`: added `base_image_vis_raw` so wandb now shows both the raw low-light base reconstruction and the normalized-for-inspection version.
+- `train.py`: added `scaled_base_image_vis` so scaled low-light structure can be inspected independently from the raw clamped brightened image.
+- `train.py`: changed `base_image_mean_*` and `base_image_channel_spread` statistics to use the raw base reconstruction rather than the normalized display image, keeping diagnostics numerically honest.
+- `utils/loss_utils.py`: rewrote `L_Reflectance_ColorBalance(...)` from a one-sided green-high penalty into a symmetric midtone channel-balance regularizer, so reflectance color drift is constrained even when the visible cast is not caused by green being numerically dominant.
+### 2026-05-07 Wandb Visualization Cleanup
+
+- `train.py`: removed `base_image_vis_raw`, `base_image_vis`, `scaled_base_image`, and `scaled_base_image_vis` from wandb logging because they overlapped heavily with `image`, `image_enhanced`, and `reflectance` while adding more confusion than signal.
+- `train.py`: removed the temporary `safe_vis_color(...)` helper after dropping the redundant base/scaled-base visualization branch.
+- Note: the old `clear_image` display path remains deleted from training visualization; only a legacy helper parameter name in `utils/loss_utils.py` still uses that label internally and does not affect current train-time outputs.
+### 2026-05-07 Reflectance Structure and Color Stabilization
+
+- `scene/gaussian_model.py`: split reflectance decoder behavior into two parts by adding `mlp_reflectance_luma_decoder`; reflectance refinement is now `luma_refine * chroma_refine`, where luma refinement is shared across RGB channels for sharper structure and chroma refinement is centered to avoid shifting overall brightness.
+- `scene/gaussian_model.py`: reduced chroma refinement to a smaller bounded range while giving luminance refinement a stronger bounded range, so detail sharpening is less likely to drag color channels apart.
+- `scene/gaussian_model.py`: added optimizer, scheduler, eval/train, and checkpoint save/load support for `mlp_reflectance_luma_decoder` in both split and unite checkpoint modes.
+- `utils/loss_utils.py`: added `L_Reflectance_Chromaticity(...)` to keep reflectance chromaticity closer to the observed low-light image on valid midtone regions.
+- `arguments/__init__.py`: added `reflectance_chroma_reg` with compatibility backfill defaults.
+- `train.py`: connected `L_Reflectance_Chromaticity`, added `reflectance_luma_decoder_mean` and `reflectance_chroma_mean` diagnostics, and regularized both chroma and luma decoder activity through the reflectance decoder regularization path.

@@ -95,6 +95,9 @@ class ModelParams(ParamGroup):
         self.reflectance_contrast_reg = 2e-3
         self.reflectance_highfreq_reg = 3e-3
         self.highlight_reflectance_reg = 1e-3
+        self.reflectance_color_balance_reg = 5e-4
+        self.reflectance_chroma_reg = 1e-3
+        self.reflectance_green_bias_margin = 0.01
         self.residual_chroma_reg = 5e-4
         self.reflectance_detail_reg = 1e-6
         self.reflectance_decoder_reg = 2e-5
@@ -227,6 +230,9 @@ def _backfill_model_compatibility(merged_dict):
         "reflectance_contrast_reg": 2e-3,
         "reflectance_highfreq_reg": 3e-3,
         "highlight_reflectance_reg": 1e-3,
+        "reflectance_color_balance_reg": 5e-4,
+        "reflectance_chroma_reg": 1e-3,
+        "reflectance_green_bias_margin": 0.01,
         "residual_chroma_reg": 5e-4,
         "reflectance_detail_reg": 1e-6,
         "reflectance_decoder_reg": 2e-5,
