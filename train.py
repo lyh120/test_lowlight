@@ -57,7 +57,7 @@ from argparse import ArgumentParser, Namespace
 from utils.visualize_utils import minmax_normalize, visualize_camera_trajectories, visualize_anchor_with_camera, visualize_heatmap, plot_point_cloud_projection, visualize_cmap
 import numpy as np
 import cv2
-from utils.pose_utils import save_pose, load_pose
+from utils.pose_utils import get_tensor_from_camera, save_pose, load_pose
 from torchvision import transforms
 import matplotlib.cm as cm
 
@@ -215,6 +215,74 @@ def _visible_count_per_view(visible_count, image_names):
     }
 
 
+def _pseudo_view_regularization_active(dataset, mode, iteration):
+    return (
+        mode in {"train", "warmuped"}
+        and getattr(dataset, "use_pseudo_view_regularization", False)
+        and iteration >= getattr(dataset, "pseudo_start_iter", 0)
+        and iteration <= getattr(dataset, "pseudo_end_iter", -1)
+    )
+
+
+def _pseudo_loss_weight(dataset, iteration):
+    start_iter = getattr(dataset, "pseudo_start_iter", 0)
+    ramp_iters = max(1, int(getattr(dataset, "pseudo_depth_ramp_iters", 1)))
+    progress = float(iteration - start_iter + 1) / float(ramp_iters)
+    return float(getattr(dataset, "pseudo_depth_weight", 0.0)) * min(1.0, max(0.0, progress))
+
+
+def _infer_pseudo_depth(depth_model, render_image):
+    render_uint8 = (
+        render_image.detach()
+        .clamp(0.0, 1.0)
+        .permute(1, 2, 0)
+        .mul(255.0)
+        .byte()
+        .cpu()
+        .numpy()
+    )
+    render_bgr = cv2.cvtColor(render_uint8, cv2.COLOR_RGB2BGR)
+    pseudo_depth = depth_model.infer_image(render_bgr)
+    if not isinstance(pseudo_depth, torch.Tensor):
+        pseudo_depth = torch.as_tensor(pseudo_depth, dtype=torch.float32)
+    else:
+        pseudo_depth = pseudo_depth.float()
+    if pseudo_depth.ndim == 2:
+        pseudo_depth = pseudo_depth.unsqueeze(0)
+    return pseudo_depth
+
+
+def _build_pseudo_depth_target(pseudo_cam, camera_by_uid, depth_prior_dict, device):
+    source_cam = camera_by_uid.get(getattr(pseudo_cam, "source_uid", pseudo_cam.uid))
+    neighbor_cam = camera_by_uid.get(getattr(pseudo_cam, "neighbor_uid", pseudo_cam.uid))
+    if source_cam is None or neighbor_cam is None:
+        return None, None
+
+    source_depth = depth_prior_dict.get(source_cam.uid)
+    neighbor_depth = depth_prior_dict.get(neighbor_cam.uid)
+    if source_depth is None or neighbor_depth is None:
+        return None, None
+
+    dummy_image = torch.zeros((3, pseudo_cam.image_height, pseudo_cam.image_width), device=device, dtype=source_depth.dtype)
+    _, source_depth_proj = Camera_Reprojection(dummy_image, dummy_image, source_depth, pseudo_cam, source_cam)
+    _, neighbor_depth_proj = Camera_Reprojection(dummy_image, dummy_image, neighbor_depth, pseudo_cam, neighbor_cam)
+
+    source_depth_proj = source_depth_proj.squeeze(0)
+    neighbor_depth_proj = neighbor_depth_proj.squeeze(0)
+    source_valid = torch.isfinite(source_depth_proj) & (source_depth_proj > 1e-6)
+    neighbor_valid = torch.isfinite(neighbor_depth_proj) & (neighbor_depth_proj > 1e-6)
+    valid_mask = source_valid | neighbor_valid
+    if valid_mask.float().mean().item() < 0.02:
+        return None, None
+
+    blended_depth = torch.zeros_like(source_depth_proj)
+    both_valid = source_valid & neighbor_valid
+    blended_depth[source_valid] = source_depth_proj[source_valid]
+    blended_depth[neighbor_valid] = neighbor_depth_proj[neighbor_valid]
+    blended_depth[both_valid] = 0.5 * (source_depth_proj[both_valid] + neighbor_depth_proj[both_valid])
+    return blended_depth.unsqueeze(0), valid_mask.unsqueeze(0).float()
+
+
 def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None, mode="train"):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
@@ -283,6 +351,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         # for i in range(len(scene.getTrainCameras())):
         #     plot_point_cloud_projection(gaussians._anchor, scene.getTrainCameras().copy()[i], os.path.join(scene.model_path, 'warmuped', f"anchor_in_view{i}.png"))
     viewpoint_stack = None
+    pseudo_stack = None
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
 
@@ -291,6 +360,8 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
 
 
     cams = scene.getTrainCameras().copy()
+    pseudo_cameras = scene.getPseudoCameras().copy()
+    camera_by_uid = {cam.uid: cam for cam in cams}
     means = torch.zeros(3, device="cuda")
     for cam in cams:
         means += cam.original_image.mean(dim=(1,2))
@@ -465,7 +536,88 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         L_enhanced_color = torch.tensor(0.0, device=gt_image.device)
         L_enhanced_color_std = torch.tensor(0.0, device=gt_image.device)
         L_enhanced_green_bias = torch.tensor(0.0, device=gt_image.device)
+        pseudo_depth_loss = torch.tensor(0.0, device=gt_image.device)
+        pseudo_loss_weight = torch.tensor(0.0, device=gt_image.device)
+        pseudo_render_depth_mean = torch.tensor(0.0, device=gt_image.device)
+        pseudo_depth_valid = torch.tensor(0.0, device=gt_image.device)
+        pseudo_view_enabled = torch.tensor(0.0, device=gt_image.device)
+        pseudo_reproj_valid_coverage = torch.tensor(0.0, device=gt_image.device)
 
+        pseudo_active = _pseudo_view_regularization_active(dataset, mode, iteration)
+        if pseudo_active and pseudo_cameras and iteration % max(1, dataset.pseudo_view_interval) == 0:
+            if not pseudo_stack:
+                pseudo_stack = pseudo_cameras.copy()
+            pseudo_cam = pseudo_stack.pop(randint(0, len(pseudo_stack) - 1))
+            pseudo_view_enabled = torch.tensor(1.0, device=gt_image.device)
+            pseudo_pose = get_tensor_from_camera(pseudo_cam.world_view_transform.transpose(0, 1))
+            pseudo_visible_mask = prefilter_voxel(
+                pseudo_cam,
+                gaussians,
+                pipe,
+                background,
+                dataset.kernel_size,
+                camera_pose=pseudo_pose,
+            )
+            pseudo_render_pkg = render(
+                pseudo_cam,
+                gaussians,
+                pipe,
+                background,
+                kernel_size=dataset.kernel_size,
+                visible_mask=pseudo_visible_mask,
+                retain_grad=False,
+                camera_pose=pseudo_pose,
+            )
+            pseudo_render = pseudo_render_pkg["render"]
+            pseudo_render_depth = pseudo_render_pkg["render_depth"]
+            pseudo_render_depth_mean = pseudo_render_depth.mean().detach()
+            pseudo_depth_prior = _infer_pseudo_depth(depth_piror_model, pseudo_render).to(gt_image.device)
+            pseudo_depth_target, pseudo_target_mask = _build_pseudo_depth_target(
+                pseudo_cam,
+                camera_by_uid,
+                depth_piror_dict,
+                gt_image.device,
+            )
+
+            reproj_loss = None
+            self_distill_loss = None
+            if pseudo_depth_target is not None and pseudo_target_mask is not None:
+                pseudo_reproj_valid_coverage = pseudo_target_mask.mean().detach()
+                target_flat = pseudo_depth_target[pseudo_target_mask > 0.5]
+                render_flat = pseudo_render_depth[pseudo_target_mask > 0.5]
+                if target_flat.numel() > 64:
+                    reproj_loss = pearson_depth_loss(render_flat.reshape(-1), target_flat.reshape(-1))
+                    reproj_local = L_Depth_similarity(
+                        minmax_normalize(pseudo_render_depth).squeeze(0),
+                        minmax_normalize(pseudo_depth_target).squeeze(0),
+                        96,
+                        0.3,
+                    )
+                    reproj_loss = reproj_loss + 0.5 * reproj_local
+
+            if pseudo_depth_prior.shape[-2:] == pseudo_render_depth.shape[-2:]:
+                pseudo_depth_flat = pseudo_depth_prior.reshape(-1)
+                pseudo_depth_std = float(pseudo_depth_flat.std(unbiased=False).item())
+                if (
+                    np.isfinite(pseudo_depth_std)
+                    and pseudo_depth_std > 1e-6
+                    and bool(torch.isfinite(pseudo_depth_prior).all().item())
+                    and bool(torch.isfinite(pseudo_render_depth).all().item())
+                ):
+                    self_distill_loss = pearson_depth_loss(
+                        pseudo_render_depth.reshape(-1),
+                        -pseudo_depth_prior.reshape(-1),
+                    )
+
+            if reproj_loss is not None or self_distill_loss is not None:
+                pseudo_depth_valid = torch.tensor(1.0, device=gt_image.device)
+                pseudo_loss_weight = torch.tensor(_pseudo_loss_weight(dataset, iteration), device=gt_image.device)
+                if reproj_loss is not None and self_distill_loss is not None:
+                    pseudo_depth_loss = 0.8 * reproj_loss + 0.2 * self_distill_loss
+                elif reproj_loss is not None:
+                    pseudo_depth_loss = reproj_loss
+                else:
+                    pseudo_depth_loss = self_distill_loss
         if torch.isnan(scaling_reg) or torch.isinf(scaling_reg):
             print("Warning: scaling_reg is nan or inf")
             print("scaling_reg:", scaling_reg.item())
@@ -557,6 +709,9 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 L_residual_reg = torch.mean(torch.abs(residual_image_for_loss)) * weight_scheduler(iteration)
                 L_residual_chroma_boost = L_Residual_Chroma_Boost(residual_image_for_loss, reflectance_image)
                 loss += L_residual_reg + 0.05 * scaling_residual_reg + dataset.residual_chroma_reg * L_residual_chroma_boost
+
+        if pseudo_depth_valid.item() > 0.0:
+            loss += pseudo_loss_weight * pseudo_depth_loss
  
         timing_stats['loss_time'] = timing_stats.get('loss_time', 0) + (time.time() - t2)
 
@@ -570,48 +725,61 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         
         with torch.no_grad():
 
-            if mode=="warmup" or not dataset.use_residual:
-                wandb.log({'loss':loss, 'iteration':iteration,
-                           'illumination_mean': illumination_image.mean(),
-                           'sg_energy': L_sg_energy,
-                           'sg_lambda_mean': L_sg_sharpness,
-                           'reflectance_consistency': L_reflectance_consistency,
-                           'reflectance_edge_mean': L_reflectance_edge,
-                           'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                           'reflectance_contrast_mean': L_reflectance_contrast,
-                           'reflectance_highfreq_mean': L_reflectance_highfreq,
-                           'reflectance_highlight_mean': L_reflectance_highlight,
-                           'reflectance_detail_mean': L_reflectance_detail,
-                           'reflectance_decoder_mean': L_reflectance_decoder,
-                           'residual_mix_weight': residual_mix_weight,
-                           'residual_chroma_boost': L_residual_chroma_boost})
-            else:
-                residual_chroma_mean = torch.abs(residual_image_for_loss - residual_image_for_loss.mean(dim=0, keepdim=True)).mean()
-                wandb.log({'loss':loss, 'iteration':iteration,
-                           'illumination_mean': illumination_image.mean(),
-                           'sg_energy': L_sg_energy,
-                           'sg_lambda_mean': L_sg_sharpness,
-                           'reflectance_consistency': L_reflectance_consistency,
-                           'reflectance_edge_mean': L_reflectance_edge,
-                           'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                           'reflectance_contrast_mean': L_reflectance_contrast,
-                           'reflectance_highfreq_mean': L_reflectance_highfreq,
-                           'reflectance_highlight_mean': L_reflectance_highlight,
-                           'reflectance_detail_mean': L_reflectance_detail,
-                           'reflectance_decoder_mean': L_reflectance_decoder,
-                           'residual_mix_weight': residual_mix_weight,
-                           'residual_hardmask_coverage': residual_hardmask_coverage,
-                           'residual_error_mask_coverage': residual_error_mask_coverage,
-                           'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
-                           'residual_chroma_mean': residual_chroma_mean,
-                           'residual_chroma_boost': L_residual_chroma_boost,
-                           'residual_enabled': float(residual_active),
-                           'enhancement_guidance_weight': enhancement_guidance_weight,
-                           'enhancement_color_mean': L_enhanced_color,
-                           'enhancement_color_std': L_enhanced_color_std,
-                           'enhancement_green_bias': L_enhanced_green_bias,
-                           'enhancement_illumination_guidance': L_diff_illumination,
-                           'enhancement_reflectance_guidance': L_diff_reflectance})
+            if wandb is not None:
+                if mode=="warmup" or not dataset.use_residual:
+                    wandb.log({'loss':loss, 'iteration':iteration,
+                               'illumination_mean': illumination_image.mean(),
+                               'sg_energy': L_sg_energy,
+                               'sg_lambda_mean': L_sg_sharpness,
+                               'pseudo_depth_loss': pseudo_depth_loss,
+                               'pseudo_loss_weight': pseudo_loss_weight,
+                               'pseudo_render_depth_mean': pseudo_render_depth_mean,
+                               'pseudo_depth_valid': pseudo_depth_valid,
+                               'pseudo_view_enabled': pseudo_view_enabled,
+                               'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
+                               'reflectance_consistency': L_reflectance_consistency,
+                               'reflectance_edge_mean': L_reflectance_edge,
+                               'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                               'reflectance_contrast_mean': L_reflectance_contrast,
+                               'reflectance_highfreq_mean': L_reflectance_highfreq,
+                               'reflectance_highlight_mean': L_reflectance_highlight,
+                               'reflectance_detail_mean': L_reflectance_detail,
+                               'reflectance_decoder_mean': L_reflectance_decoder,
+                               'residual_mix_weight': residual_mix_weight,
+                               'residual_chroma_boost': L_residual_chroma_boost})
+                else:
+                    residual_chroma_mean = torch.abs(residual_image_for_loss - residual_image_for_loss.mean(dim=0, keepdim=True)).mean()
+                    wandb.log({'loss':loss, 'iteration':iteration,
+                               'illumination_mean': illumination_image.mean(),
+                               'sg_energy': L_sg_energy,
+                               'sg_lambda_mean': L_sg_sharpness,
+                               'pseudo_depth_loss': pseudo_depth_loss,
+                               'pseudo_loss_weight': pseudo_loss_weight,
+                               'pseudo_render_depth_mean': pseudo_render_depth_mean,
+                               'pseudo_depth_valid': pseudo_depth_valid,
+                               'pseudo_view_enabled': pseudo_view_enabled,
+                               'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
+                               'reflectance_consistency': L_reflectance_consistency,
+                               'reflectance_edge_mean': L_reflectance_edge,
+                               'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                               'reflectance_contrast_mean': L_reflectance_contrast,
+                               'reflectance_highfreq_mean': L_reflectance_highfreq,
+                               'reflectance_highlight_mean': L_reflectance_highlight,
+                               'reflectance_detail_mean': L_reflectance_detail,
+                               'reflectance_decoder_mean': L_reflectance_decoder,
+                               'residual_mix_weight': residual_mix_weight,
+                               'residual_hardmask_coverage': residual_hardmask_coverage,
+                               'residual_error_mask_coverage': residual_error_mask_coverage,
+                               'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
+                               'residual_chroma_mean': residual_chroma_mean,
+                               'residual_chroma_boost': L_residual_chroma_boost,
+                               'residual_enabled': float(residual_active),
+                               'enhancement_guidance_weight': enhancement_guidance_weight,
+                               'enhancement_color_mean': L_enhanced_color,
+                               'enhancement_color_std': L_enhanced_color_std,
+                               'enhancement_green_bias': L_enhanced_green_bias,
+                               'enhancement_illumination_guidance': L_diff_illumination,
+                               'enhancement_reflectance_guidance': L_diff_reflectance})
             if (iteration - 1) % 600 == 0:
                 gt_image = torch.clamp(gt_image * enhance_ratio, 0.0, 1.0)
                 image = torch.clamp(image_tmp * enhance_ratio, 0.0, 1.0)
@@ -633,41 +801,48 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 enhanced_image_pil = torchvision.transforms.ToPILImage()(enhanced_image)
                 
 
-                wandb.log({'loss':loss, 'iteration':iteration,
-                        'gt_image':wandb.Image(torchvision.transforms.ToPILImage()(gt_image)),
-                        'image':wandb.Image(torchvision.transforms.ToPILImage()(image)),
-                        'depth':wandb.Image(1-minmax_normalize(depth_image)),
-                        'residual_image':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_vis)),
-                        'residual_image_raw':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_raw)),
-                        'residual_abs_mean_raw': residual_abs.mean(),
-                        'residual_abs_mean_used': residual_abs_used.mean(),
-                        'residual_abs_mean': residual_abs.mean(),
-                        'reflectance_edge_mean': L_reflectance_edge,
-                        'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                        'reflectance_contrast_mean': L_reflectance_contrast,
-                        'reflectance_highfreq_mean': L_reflectance_highfreq,
-                        'reflectance_detail_mean': L_reflectance_detail,
-                        'reflectance_decoder_mean': L_reflectance_decoder,
-                        'reflectance_highlight_mean': L_reflectance_highlight,
-                        'residual_hardmask_coverage': residual_hardmask_coverage,
-                        'residual_error_mask_coverage': residual_error_mask_coverage,
-                        'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
-                        'residual_chroma_mean': residual_chroma_mean,
-                        'residual_mix_weight': residual_mix_weight,
-                        'residual_chroma_boost': L_residual_chroma_boost,
-                        'enhancement_color_mean': L_enhanced_color,
-                        'enhancement_color_std': L_enhanced_color_std,
-                        'enhancement_green_bias': L_enhanced_green_bias,
-                        'enhancement_illumination_guidance': L_diff_illumination,
-                        'enhancement_reflectance_guidance': L_diff_reflectance,
-                        'illumination':wandb.Image(torchvision.transforms.ToPILImage()(illumination_image)),
-                        'reflectance':wandb.Image(torchvision.transforms.ToPILImage()(reflectance_image)),
-                        'depth_piror_image':wandb.Image(torchvision.transforms.ToPILImage()(depth_piror_norm)),
-                        'clear_image':wandb.Image(enhanced_image_pil),
-                        'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image)),
-                        'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image * reflectance_image)),
-                        'refined_image':wandb.Image(torchvision.transforms.ToPILImage()(refined_image_dict[viewpoint_cam.uid].cuda())),
-                })
+                if wandb is not None:
+                    wandb.log({'loss':loss, 'iteration':iteration,
+                            'gt_image':wandb.Image(torchvision.transforms.ToPILImage()(gt_image)),
+                            'image':wandb.Image(torchvision.transforms.ToPILImage()(image)),
+                            'depth':wandb.Image(1-minmax_normalize(depth_image)),
+                            'pseudo_depth_loss': pseudo_depth_loss,
+                            'pseudo_loss_weight': pseudo_loss_weight,
+                            'pseudo_render_depth_mean': pseudo_render_depth_mean,
+                            'pseudo_depth_valid': pseudo_depth_valid,
+                            'pseudo_view_enabled': pseudo_view_enabled,
+                            'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
+                            'residual_image':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_vis)),
+                            'residual_image_raw':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_raw)),
+                            'residual_abs_mean_raw': residual_abs.mean(),
+                            'residual_abs_mean_used': residual_abs_used.mean(),
+                            'residual_abs_mean': residual_abs.mean(),
+                            'reflectance_edge_mean': L_reflectance_edge,
+                            'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                            'reflectance_contrast_mean': L_reflectance_contrast,
+                            'reflectance_highfreq_mean': L_reflectance_highfreq,
+                            'reflectance_detail_mean': L_reflectance_detail,
+                            'reflectance_decoder_mean': L_reflectance_decoder,
+                            'reflectance_highlight_mean': L_reflectance_highlight,
+                            'residual_hardmask_coverage': residual_hardmask_coverage,
+                            'residual_error_mask_coverage': residual_error_mask_coverage,
+                            'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
+                            'residual_chroma_mean': residual_chroma_mean,
+                            'residual_mix_weight': residual_mix_weight,
+                            'residual_chroma_boost': L_residual_chroma_boost,
+                            'enhancement_color_mean': L_enhanced_color,
+                            'enhancement_color_std': L_enhanced_color_std,
+                            'enhancement_green_bias': L_enhanced_green_bias,
+                            'enhancement_illumination_guidance': L_diff_illumination,
+                            'enhancement_reflectance_guidance': L_diff_reflectance,
+                            'illumination':wandb.Image(torchvision.transforms.ToPILImage()(illumination_image)),
+                            'reflectance':wandb.Image(torchvision.transforms.ToPILImage()(reflectance_image)),
+                            'depth_piror_image':wandb.Image(torchvision.transforms.ToPILImage()(depth_piror_norm)),
+                            'clear_image':wandb.Image(enhanced_image_pil),
+                            'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image)),
+                            'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image * reflectance_image)),
+                            'refined_image':wandb.Image(torchvision.transforms.ToPILImage()(refined_image_dict[viewpoint_cam.uid].cuda())),
+                    })
 
             # debug
             if iteration % 600 == 0:
@@ -675,6 +850,12 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 print("illumination_image", illumination_image.mean())
                 print("sg_energy", L_sg_energy)
                 print("sg_lambda_mean", L_sg_sharpness)
+                print("pseudo_depth_loss", pseudo_depth_loss)
+                print("pseudo_loss_weight", pseudo_loss_weight)
+                print("pseudo_render_depth_mean", pseudo_render_depth_mean)
+                print("pseudo_depth_valid", pseudo_depth_valid)
+                print("pseudo_view_enabled", pseudo_view_enabled)
+                print("pseudo_reproj_valid_coverage", pseudo_reproj_valid_coverage)
                 print("residual_image_raw_mean", residual_image_raw.mean())
                 print("residual_abs_mean_raw", residual_abs.mean())
                 print("residual_abs_mean_used", residual_abs_used.mean())
@@ -705,9 +886,9 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
 
             if iteration % 10 == 0:
                 if mode=="warmup" or not dataset.use_residual:
-                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
+                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_pseudo": f"{pseudo_depth_loss:.{5}f}", "pseudo_cov": f"{pseudo_reproj_valid_coverage:.{3}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
                 else:
-                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_illu": f"{L_illu:.{5}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_residual_reg": f"{L_residual_reg:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
+                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_illu": f"{L_illu:.{5}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_pseudo": f"{pseudo_depth_loss:.{5}f}", "pseudo_cov": f"{pseudo_reproj_valid_coverage:.{3}f}", "L_residual_reg": f"{L_residual_reg:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
                 progress_bar.update(10)
             
 

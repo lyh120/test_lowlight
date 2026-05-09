@@ -6,6 +6,7 @@ from typing import Tuple
 from .stepfun import sample_np, sample
 import scipy
 from scipy.spatial.transform import Rotation as R
+from scipy.spatial.transform import Slerp
 
 
 def quad2rotation(q):
@@ -629,3 +630,77 @@ def load_pose(path):
     quat_pose = torch.stack(quat_pose).to('cuda')
 
     return quat_pose
+
+
+def _view_to_w2c(view):
+    w2c = np.eye(4, dtype=np.float32)
+    w2c[:3, :3] = np.asarray(view.R, dtype=np.float32).T
+    w2c[:3, 3] = np.asarray(view.T, dtype=np.float32)
+    return w2c
+
+
+def _view_to_c2w(view):
+    return np.linalg.inv(_view_to_w2c(view))
+
+
+def build_local_pseudo_poses(
+    views,
+    pool_size=1024,
+    interp_ratio_min=0.25,
+    interp_ratio_max=0.75,
+    trans_jitter=0.03,
+    rot_jitter_deg=3.0,
+    rng=None,
+):
+    """Generate bounded local pseudo poses by interpolating neighboring real views."""
+    if len(views) < 2 or pool_size <= 0:
+        return []
+
+    rng = np.random.default_rng() if rng is None else rng
+    interp_min = float(min(interp_ratio_min, interp_ratio_max))
+    interp_max = float(max(interp_ratio_min, interp_ratio_max))
+
+    c2w_poses = np.stack([_view_to_c2w(view) for view in views], axis=0)
+    centers = c2w_poses[:, :3, 3]
+    pairwise_dist = np.linalg.norm(centers[:, None, :] - centers[None, :, :], axis=-1)
+    np.fill_diagonal(pairwise_dist, np.inf)
+    nearest_indices = np.argmin(pairwise_dist, axis=1)
+
+    pseudo_pose_specs = []
+    for pose_idx in range(pool_size):
+        base_idx = pose_idx % len(views)
+        neighbor_idx = int(nearest_indices[base_idx])
+        if not np.isfinite(pairwise_dist[base_idx, neighbor_idx]):
+            continue
+
+        base_pose = c2w_poses[base_idx]
+        neighbor_pose = c2w_poses[neighbor_idx]
+        alpha = float(rng.uniform(interp_min, interp_max))
+
+        key_rots = R.from_matrix(np.stack([base_pose[:3, :3], neighbor_pose[:3, :3]], axis=0))
+        interp_rot = Slerp([0.0, 1.0], key_rots)([alpha]).as_matrix()[0]
+        interp_center = (1.0 - alpha) * base_pose[:3, 3] + alpha * neighbor_pose[:3, 3]
+
+        baseline = max(float(pairwise_dist[base_idx, neighbor_idx]), 1e-4)
+        center_jitter = rng.normal(size=3).astype(np.float32) * (baseline * float(trans_jitter))
+        rot_jitter = R.from_euler(
+            "xyz",
+            rng.normal(size=3) * float(rot_jitter_deg),
+            degrees=True,
+        ).as_matrix().astype(np.float32)
+
+        pseudo_c2w = np.eye(4, dtype=np.float32)
+        pseudo_c2w[:3, :3] = interp_rot @ rot_jitter
+        pseudo_c2w[:3, 3] = interp_center + center_jitter
+        pseudo_pose_specs.append(
+            {
+                "w2c": np.linalg.inv(pseudo_c2w).astype(np.float32),
+                "source_uid": int(getattr(views[base_idx], "uid", base_idx)),
+                "neighbor_uid": int(getattr(views[neighbor_idx], "uid", neighbor_idx)),
+                "base_index": int(base_idx),
+                "neighbor_index": int(neighbor_idx),
+                "pseudo_index": int(pose_idx),
+            }
+        )
+
+    return pseudo_pose_specs
