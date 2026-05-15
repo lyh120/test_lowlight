@@ -13,6 +13,7 @@ import os
 import numpy as np
 import sys
 import importlib.util
+import shlex
 
 import subprocess
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +58,7 @@ from argparse import ArgumentParser, Namespace
 from utils.visualize_utils import minmax_normalize, visualize_camera_trajectories, visualize_anchor_with_camera, visualize_heatmap, plot_point_cloud_projection, visualize_cmap
 import numpy as np
 import cv2
-from utils.pose_utils import get_tensor_from_camera, save_pose, load_pose
+from utils.pose_utils import save_pose, load_pose
 from torchvision import transforms
 import matplotlib.cm as cm
 
@@ -215,72 +216,169 @@ def _visible_count_per_view(visible_count, image_names):
     }
 
 
-def _pseudo_view_regularization_active(dataset, mode, iteration):
+def compute_enhance_ratio(cameras):
+    means = torch.zeros(3, device="cuda")
+    for cam in cameras:
+        means += cam.original_image.mean(dim=(1, 2))
+    mean = (means / len(cameras)).mean()
+    return int(0.45 / mean)
+
+
+def _expected_camera_info(cameras):
+    expected = {}
+    for cam in cameras:
+        height, width = cam.original_image.shape[1], cam.original_image.shape[2]
+        expected[int(cam.uid)] = (int(height), int(width))
+    return expected
+
+
+def _pseudo_gt_path(cache_dir, uid):
+    return os.path.join(cache_dir, f"{int(uid)}.png")
+
+
+def load_cached_pseudo_gt(cache_dir, cameras):
+    expected = _expected_camera_info(cameras)
+    missing = [uid for uid in expected if not os.path.exists(_pseudo_gt_path(cache_dir, uid))]
+    if missing:
+        return None, missing
+
+    refined_image_dict = {}
+    for uid, (height, width) in expected.items():
+        image = Image.open(_pseudo_gt_path(cache_dir, uid)).convert("RGB")
+        if image.size != (width, height):
+            image = image.resize((width, height), Image.BICUBIC)
+        refined_image_dict[uid] = transforms.ToTensor()(image).contiguous()
+    return refined_image_dict, []
+
+
+def generate_stable_sr_pseudo_gt(cameras, cache_dir, enhance_ratio):
+    print(f"[INFO] Generating StableSR pseudo GT images into {cache_dir}")
+    sd_model, vq_model, sd_opt = get_SRModel()
+    print("[INFO] StableSR models loaded.")
+
+    progress_bar = tqdm(cameras, desc="StableSR pseudo GT progress")
+    refined_image_dict = {}
+    for cam in progress_bar:
+        uid = int(cam.uid)
+        input_image = (cam.original_image.cuda() * enhance_ratio).unsqueeze(0)
+        output_image = SD_refine(sd_model, vq_model, input_image, sd_opt)
+        if output_image.dim() == 4 and output_image.shape[0] == 1:
+            output_image = output_image.squeeze(0)
+        if output_image.dim() != 3 or output_image.shape[0] != 3:
+            raise RuntimeError(f"StableSR returned unexpected pseudo GT shape for uid {uid}: {tuple(output_image.shape)}")
+        output_image = output_image.detach().cpu().contiguous()
+        refined_image_dict[uid] = output_image
+        torchvision.utils.save_image(output_image, _pseudo_gt_path(cache_dir, uid))
+        progress_bar.set_description(f"StableSR pseudo GT progress (UID: {uid})")
+
+    sd_model.to("cpu")
+    del sd_model
+    del vq_model
+    del sd_opt
+    progress_bar.close()
+    torch.cuda.empty_cache()
+    return refined_image_dict
+
+
+def _resolve_project_path(path):
+    if os.path.isabs(path):
+        return path
+    return os.path.join(PROJECT_ROOT, path)
+
+
+def _external_conda_command(conda_env, script_path, input_dir, output_dir, scene_name, enhance_ratio, gpu):
+    script_args = [
+        "bash",
+        shlex.quote(script_path),
+        "--input_dir",
+        shlex.quote(input_dir),
+        "--output_dir",
+        shlex.quote(output_dir),
+        "--scene_name",
+        shlex.quote(scene_name),
+        "--enhance_ratio",
+        shlex.quote(str(enhance_ratio)),
+        "--gpu",
+        shlex.quote(str(gpu)),
+    ]
+    run_script = " ".join(script_args)
+    if not conda_env:
+        return run_script
+
+    quoted_env = shlex.quote(conda_env)
     return (
-        mode in {"train", "warmuped"}
-        and getattr(dataset, "use_pseudo_view_regularization", False)
-        and iteration >= getattr(dataset, "pseudo_start_iter", 0)
-        and iteration <= getattr(dataset, "pseudo_end_iter", -1)
+        "set -e; "
+        'if command -v conda >/dev/null 2>&1; then '
+        'source "$(conda info --base)/etc/profile.d/conda.sh"; '
+        'elif [ -f "$HOME/miniconda3/etc/profile.d/conda.sh" ]; then '
+        'source "$HOME/miniconda3/etc/profile.d/conda.sh"; '
+        'elif [ -f "$HOME/anaconda3/etc/profile.d/conda.sh" ]; then '
+        'source "$HOME/anaconda3/etc/profile.d/conda.sh"; '
+        'else echo "Could not find conda.sh for pseudo GT backend." >&2; exit 1; fi; '
+        f"conda activate {quoted_env}; {run_script}"
     )
 
 
-def _pseudo_loss_weight(dataset, iteration):
-    start_iter = getattr(dataset, "pseudo_start_iter", 0)
-    ramp_iters = max(1, int(getattr(dataset, "pseudo_depth_ramp_iters", 1)))
-    progress = float(iteration - start_iter + 1) / float(ramp_iters)
-    return float(getattr(dataset, "pseudo_depth_weight", 0.0)) * min(1.0, max(0.0, progress))
+def generate_external_pseudo_gt(dataset, cameras, cache_dir, enhance_ratio, gpu):
+    if not dataset.pseudo_gt_script:
+        raise ValueError("--pseudo_gt_script is required when --pseudo_gt_backend external is used.")
 
+    script_path = _resolve_project_path(dataset.pseudo_gt_script)
+    if not os.path.exists(script_path):
+        raise FileNotFoundError(f"Pseudo GT script not found: {script_path}")
 
-def _infer_pseudo_depth(depth_model, render_image):
-    render_uint8 = (
-        render_image.detach()
-        .clamp(0.0, 1.0)
-        .permute(1, 2, 0)
-        .mul(255.0)
-        .byte()
-        .cpu()
-        .numpy()
+    input_dir = os.path.join(dataset.source_path, f"pseudo_gt_inputs_{enhance_ratio}")
+    os.makedirs(input_dir, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
+
+    for cam in cameras:
+        input_image = torch.clamp(cam.original_image * enhance_ratio, 0.0, 1.0)
+        torchvision.utils.save_image(input_image, os.path.join(input_dir, f"{int(cam.uid)}.png"))
+
+    scene_name = os.path.basename(os.path.normpath(dataset.source_path))
+    command = _external_conda_command(
+        dataset.pseudo_gt_conda_env,
+        script_path,
+        input_dir,
+        cache_dir,
+        scene_name,
+        enhance_ratio,
+        gpu,
     )
-    render_bgr = cv2.cvtColor(render_uint8, cv2.COLOR_RGB2BGR)
-    pseudo_depth = depth_model.infer_image(render_bgr)
-    if not isinstance(pseudo_depth, torch.Tensor):
-        pseudo_depth = torch.as_tensor(pseudo_depth, dtype=torch.float32)
+    print(f"[INFO] Running external pseudo GT backend: {dataset.pseudo_gt_name}")
+    print(f"[INFO] Pseudo GT command: bash -lc {command}")
+    subprocess.run(["bash", "-lc", command], check=True)
+
+    refined_image_dict, missing = load_cached_pseudo_gt(cache_dir, cameras)
+    if missing:
+        preview = ", ".join(str(uid) for uid in missing[:10])
+        raise RuntimeError(f"External pseudo GT generation missed {len(missing)} files: {preview}")
+    return refined_image_dict
+
+
+def prepare_pseudo_gt(dataset, cameras, enhance_ratio, gpu):
+    backend = dataset.pseudo_gt_backend
+    if backend not in ("stable_sr", "external"):
+        raise ValueError(f"Unsupported pseudo GT backend: {backend}")
+
+    if backend == "stable_sr":
+        cache_dir = os.path.join(dataset.source_path, f"diffusion_prior_{enhance_ratio}")
     else:
-        pseudo_depth = pseudo_depth.float()
-    if pseudo_depth.ndim == 2:
-        pseudo_depth = pseudo_depth.unsqueeze(0)
-    return pseudo_depth
+        cache_dir = os.path.join(dataset.source_path, f"diffusion_prior_{dataset.pseudo_gt_name}_{enhance_ratio}")
+    os.makedirs(cache_dir, exist_ok=True)
 
+    if dataset.pseudo_gt_force_regenerate:
+        print(f"[INFO] Force regenerating pseudo GT cache: {cache_dir}")
+    else:
+        refined_image_dict, missing = load_cached_pseudo_gt(cache_dir, cameras)
+        if refined_image_dict is not None:
+            print(f"[INFO] Loading existing pseudo GT images from {cache_dir}")
+            return refined_image_dict
+        print(f"[INFO] Pseudo GT cache incomplete at {cache_dir}; missing {len(missing)} images.")
 
-def _build_pseudo_depth_target(pseudo_cam, camera_by_uid, depth_prior_dict, device):
-    source_cam = camera_by_uid.get(getattr(pseudo_cam, "source_uid", pseudo_cam.uid))
-    neighbor_cam = camera_by_uid.get(getattr(pseudo_cam, "neighbor_uid", pseudo_cam.uid))
-    if source_cam is None or neighbor_cam is None:
-        return None, None
-
-    source_depth = depth_prior_dict.get(source_cam.uid)
-    neighbor_depth = depth_prior_dict.get(neighbor_cam.uid)
-    if source_depth is None or neighbor_depth is None:
-        return None, None
-
-    dummy_image = torch.zeros((3, pseudo_cam.image_height, pseudo_cam.image_width), device=device, dtype=source_depth.dtype)
-    _, source_depth_proj = Camera_Reprojection(dummy_image, dummy_image, source_depth, pseudo_cam, source_cam)
-    _, neighbor_depth_proj = Camera_Reprojection(dummy_image, dummy_image, neighbor_depth, pseudo_cam, neighbor_cam)
-
-    source_depth_proj = source_depth_proj.squeeze(0)
-    neighbor_depth_proj = neighbor_depth_proj.squeeze(0)
-    source_valid = torch.isfinite(source_depth_proj) & (source_depth_proj > 1e-6)
-    neighbor_valid = torch.isfinite(neighbor_depth_proj) & (neighbor_depth_proj > 1e-6)
-    valid_mask = source_valid | neighbor_valid
-    if valid_mask.float().mean().item() < 0.02:
-        return None, None
-
-    blended_depth = torch.zeros_like(source_depth_proj)
-    both_valid = source_valid & neighbor_valid
-    blended_depth[source_valid] = source_depth_proj[source_valid]
-    blended_depth[neighbor_valid] = neighbor_depth_proj[neighbor_valid]
-    blended_depth[both_valid] = 0.5 * (source_depth_proj[both_valid] + neighbor_depth_proj[both_valid])
-    return blended_depth.unsqueeze(0), valid_mask.unsqueeze(0).float()
+    if backend == "stable_sr":
+        return generate_stable_sr_pseudo_gt(cameras, cache_dir, enhance_ratio)
+    return generate_external_pseudo_gt(dataset, cameras, cache_dir, enhance_ratio, gpu)
 
 
 def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, wandb=None, logger=None, ply_path=None, mode="train"):
@@ -351,70 +449,18 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         # for i in range(len(scene.getTrainCameras())):
         #     plot_point_cloud_projection(gaussians._anchor, scene.getTrainCameras().copy()[i], os.path.join(scene.model_path, 'warmuped', f"anchor_in_view{i}.png"))
     viewpoint_stack = None
-    pseudo_stack = None
     ema_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
 
-    enhanced_image_dict = {}
-    refined_image_dict = {}
-
-
     cams = scene.getTrainCameras().copy()
-    pseudo_cameras = scene.getPseudoCameras().copy()
-    camera_by_uid = {cam.uid: cam for cam in cams}
-    means = torch.zeros(3, device="cuda")
-    for cam in cams:
-        means += cam.original_image.mean(dim=(1,2))
-    mean = (means / len(cams)).mean()
-    enhance_ratio = int(0.45/mean)
+    enhance_ratio = compute_enhance_ratio(cams)
     first_iter += 1
 
-    ## diffusion prior setup
-    diff_path = os.path.join(dataset.source_path, "diffusion_prior_" + str(enhance_ratio))
-    os.makedirs(diff_path, exist_ok=True)
-    if os.listdir(diff_path):  # Check if the directory is not empty
-        print(f"[INFO] Loading existing diffusion prior images from {diff_path}")
-        for path_name in os.listdir(diff_path):
-            uid = int(path_name.split('.')[0])
-            refined_image_dict[uid] = transforms.ToTensor()(Image.open(os.path.join(diff_path, path_name)).convert("RGB"))
+    if mode == "warmup":
+        refined_image_dict = {}
+        print("[INFO] Skipping pseudo GT preparation during warmup; enhancement losses are inactive in warmup.")
     else:
-        cams = scene.getTrainCameras().copy()
-        print(f"[INFO] Loading SD models...")
-        sd_model, vq_model, sd_opt = get_SRModel()
-        print(f"[INFO] SD models loaded!")
-
-        print("SD rendering progress")
-        progress_bar = tqdm(cams, desc="SD rendering progress")
-
-        for cam in progress_bar:
-            uid = cam.uid
-            input_image = cam.original_image.cuda() * enhance_ratio
-            # # Save input image for debugging
-            # if not os.path.exists("./input_image"):
-            #     os.makedirs("./input_images")
-            # torchvision.utils.save_image(input_image, os.path.join("input_images", f"input_image_{uid}.png"))
-
-            # Process the image
-            input_image = input_image.unsqueeze(0)
-            output = SD_refine(sd_model, vq_model, input_image, sd_opt)
-            output_image = output.squeeze(0)
-            refined_image_dict[cam.uid] = output_image
-            # Save refined image
-            torchvision.utils.save_image(output_image, os.path.join(diff_path, f"{uid}.png"))
-            # # Save refined image for debugging
-            # if not os.path.exists("./refined_image"):
-            #     os.makedirs("./refined_images")
-            # torchvision.utils.save_image(output_image, os.path.join("refined_images", f"refined_image_{uid}.png"))
-
-            # Update progress bar
-            progress_bar.set_description(f"SD rendering progress (UID: {uid})")
-
-        # Clean up
-        sd_model.to('cpu')
-        del sd_model  
-        del vq_model  
-        del sd_opt  
-        progress_bar.close()
+        refined_image_dict = prepare_pseudo_gt(dataset, cams, enhance_ratio, getattr(args, "gpu", "-1"))
           
     timing_stats = {}
     total_start_time = time.time()
@@ -536,88 +582,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         L_enhanced_color = torch.tensor(0.0, device=gt_image.device)
         L_enhanced_color_std = torch.tensor(0.0, device=gt_image.device)
         L_enhanced_green_bias = torch.tensor(0.0, device=gt_image.device)
-        pseudo_depth_loss = torch.tensor(0.0, device=gt_image.device)
-        pseudo_loss_weight = torch.tensor(0.0, device=gt_image.device)
-        pseudo_render_depth_mean = torch.tensor(0.0, device=gt_image.device)
-        pseudo_depth_valid = torch.tensor(0.0, device=gt_image.device)
-        pseudo_view_enabled = torch.tensor(0.0, device=gt_image.device)
-        pseudo_reproj_valid_coverage = torch.tensor(0.0, device=gt_image.device)
 
-        pseudo_active = _pseudo_view_regularization_active(dataset, mode, iteration)
-        if pseudo_active and pseudo_cameras and iteration % max(1, dataset.pseudo_view_interval) == 0:
-            if not pseudo_stack:
-                pseudo_stack = pseudo_cameras.copy()
-            pseudo_cam = pseudo_stack.pop(randint(0, len(pseudo_stack) - 1))
-            pseudo_view_enabled = torch.tensor(1.0, device=gt_image.device)
-            pseudo_pose = get_tensor_from_camera(pseudo_cam.world_view_transform.transpose(0, 1))
-            pseudo_visible_mask = prefilter_voxel(
-                pseudo_cam,
-                gaussians,
-                pipe,
-                background,
-                dataset.kernel_size,
-                camera_pose=pseudo_pose,
-            )
-            pseudo_render_pkg = render(
-                pseudo_cam,
-                gaussians,
-                pipe,
-                background,
-                kernel_size=dataset.kernel_size,
-                visible_mask=pseudo_visible_mask,
-                retain_grad=False,
-                camera_pose=pseudo_pose,
-            )
-            pseudo_render = pseudo_render_pkg["render"]
-            pseudo_render_depth = pseudo_render_pkg["render_depth"]
-            pseudo_render_depth_mean = pseudo_render_depth.mean().detach()
-            pseudo_depth_prior = _infer_pseudo_depth(depth_piror_model, pseudo_render).to(gt_image.device)
-            pseudo_depth_target, pseudo_target_mask = _build_pseudo_depth_target(
-                pseudo_cam,
-                camera_by_uid,
-                depth_piror_dict,
-                gt_image.device,
-            )
-
-            reproj_loss = None
-            self_distill_loss = None
-            if pseudo_depth_target is not None and pseudo_target_mask is not None:
-                pseudo_reproj_valid_coverage = pseudo_target_mask.mean().detach()
-                target_flat = pseudo_depth_target[pseudo_target_mask > 0.5]
-                render_flat = pseudo_render_depth[pseudo_target_mask > 0.5]
-                if target_flat.numel() > 64:
-                    reproj_loss = pearson_depth_loss(render_flat.reshape(-1), target_flat.reshape(-1))
-                    reproj_local = L_Depth_similarity(
-                        minmax_normalize(pseudo_render_depth).squeeze(0),
-                        minmax_normalize(pseudo_depth_target).squeeze(0),
-                        96,
-                        0.3,
-                    )
-                    reproj_loss = reproj_loss + 0.5 * reproj_local
-
-            if pseudo_depth_prior.shape[-2:] == pseudo_render_depth.shape[-2:]:
-                pseudo_depth_flat = pseudo_depth_prior.reshape(-1)
-                pseudo_depth_std = float(pseudo_depth_flat.std(unbiased=False).item())
-                if (
-                    np.isfinite(pseudo_depth_std)
-                    and pseudo_depth_std > 1e-6
-                    and bool(torch.isfinite(pseudo_depth_prior).all().item())
-                    and bool(torch.isfinite(pseudo_render_depth).all().item())
-                ):
-                    self_distill_loss = pearson_depth_loss(
-                        pseudo_render_depth.reshape(-1),
-                        -pseudo_depth_prior.reshape(-1),
-                    )
-
-            if reproj_loss is not None or self_distill_loss is not None:
-                pseudo_depth_valid = torch.tensor(1.0, device=gt_image.device)
-                pseudo_loss_weight = torch.tensor(_pseudo_loss_weight(dataset, iteration), device=gt_image.device)
-                if reproj_loss is not None and self_distill_loss is not None:
-                    pseudo_depth_loss = 0.8 * reproj_loss + 0.2 * self_distill_loss
-                elif reproj_loss is not None:
-                    pseudo_depth_loss = reproj_loss
-                else:
-                    pseudo_depth_loss = self_distill_loss
         if torch.isnan(scaling_reg) or torch.isinf(scaling_reg):
             print("Warning: scaling_reg is nan or inf")
             print("scaling_reg:", scaling_reg.item())
@@ -668,7 +633,7 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                     L_Smooth(illumination_enhanced_image / enhance_ratio, gt_image, kernel_size=9)
                     * dataset.enhancement_smooth_reg
                 )
-                refined_target = refined_image_dict[viewpoint_cam.uid].cuda()
+                refined_target = refined_image_dict[int(viewpoint_cam.uid)].cuda()
                 image_enhanced_pred = torch.clamp(illumination_enhanced_image * reflectance_image, 0.0, 1.0)
                 pred_mean = image_enhanced_pred.mean(dim=(1, 2))
                 target_mean = refined_target.mean(dim=(1, 2))
@@ -709,9 +674,6 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 L_residual_reg = torch.mean(torch.abs(residual_image_for_loss)) * weight_scheduler(iteration)
                 L_residual_chroma_boost = L_Residual_Chroma_Boost(residual_image_for_loss, reflectance_image)
                 loss += L_residual_reg + 0.05 * scaling_residual_reg + dataset.residual_chroma_reg * L_residual_chroma_boost
-
-        if pseudo_depth_valid.item() > 0.0:
-            loss += pseudo_loss_weight * pseudo_depth_loss
  
         timing_stats['loss_time'] = timing_stats.get('loss_time', 0) + (time.time() - t2)
 
@@ -725,61 +687,48 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
         
         with torch.no_grad():
 
-            if wandb is not None:
-                if mode=="warmup" or not dataset.use_residual:
-                    wandb.log({'loss':loss, 'iteration':iteration,
-                               'illumination_mean': illumination_image.mean(),
-                               'sg_energy': L_sg_energy,
-                               'sg_lambda_mean': L_sg_sharpness,
-                               'pseudo_depth_loss': pseudo_depth_loss,
-                               'pseudo_loss_weight': pseudo_loss_weight,
-                               'pseudo_render_depth_mean': pseudo_render_depth_mean,
-                               'pseudo_depth_valid': pseudo_depth_valid,
-                               'pseudo_view_enabled': pseudo_view_enabled,
-                               'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
-                               'reflectance_consistency': L_reflectance_consistency,
-                               'reflectance_edge_mean': L_reflectance_edge,
-                               'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                               'reflectance_contrast_mean': L_reflectance_contrast,
-                               'reflectance_highfreq_mean': L_reflectance_highfreq,
-                               'reflectance_highlight_mean': L_reflectance_highlight,
-                               'reflectance_detail_mean': L_reflectance_detail,
-                               'reflectance_decoder_mean': L_reflectance_decoder,
-                               'residual_mix_weight': residual_mix_weight,
-                               'residual_chroma_boost': L_residual_chroma_boost})
-                else:
-                    residual_chroma_mean = torch.abs(residual_image_for_loss - residual_image_for_loss.mean(dim=0, keepdim=True)).mean()
-                    wandb.log({'loss':loss, 'iteration':iteration,
-                               'illumination_mean': illumination_image.mean(),
-                               'sg_energy': L_sg_energy,
-                               'sg_lambda_mean': L_sg_sharpness,
-                               'pseudo_depth_loss': pseudo_depth_loss,
-                               'pseudo_loss_weight': pseudo_loss_weight,
-                               'pseudo_render_depth_mean': pseudo_render_depth_mean,
-                               'pseudo_depth_valid': pseudo_depth_valid,
-                               'pseudo_view_enabled': pseudo_view_enabled,
-                               'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
-                               'reflectance_consistency': L_reflectance_consistency,
-                               'reflectance_edge_mean': L_reflectance_edge,
-                               'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                               'reflectance_contrast_mean': L_reflectance_contrast,
-                               'reflectance_highfreq_mean': L_reflectance_highfreq,
-                               'reflectance_highlight_mean': L_reflectance_highlight,
-                               'reflectance_detail_mean': L_reflectance_detail,
-                               'reflectance_decoder_mean': L_reflectance_decoder,
-                               'residual_mix_weight': residual_mix_weight,
-                               'residual_hardmask_coverage': residual_hardmask_coverage,
-                               'residual_error_mask_coverage': residual_error_mask_coverage,
-                               'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
-                               'residual_chroma_mean': residual_chroma_mean,
-                               'residual_chroma_boost': L_residual_chroma_boost,
-                               'residual_enabled': float(residual_active),
-                               'enhancement_guidance_weight': enhancement_guidance_weight,
-                               'enhancement_color_mean': L_enhanced_color,
-                               'enhancement_color_std': L_enhanced_color_std,
-                               'enhancement_green_bias': L_enhanced_green_bias,
-                               'enhancement_illumination_guidance': L_diff_illumination,
-                               'enhancement_reflectance_guidance': L_diff_reflectance})
+            if mode=="warmup" or not dataset.use_residual:
+                wandb.log({'loss':loss, 'iteration':iteration,
+                           'illumination_mean': illumination_image.mean(),
+                           'sg_energy': L_sg_energy,
+                           'sg_lambda_mean': L_sg_sharpness,
+                           'reflectance_consistency': L_reflectance_consistency,
+                           'reflectance_edge_mean': L_reflectance_edge,
+                           'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                           'reflectance_contrast_mean': L_reflectance_contrast,
+                           'reflectance_highfreq_mean': L_reflectance_highfreq,
+                           'reflectance_highlight_mean': L_reflectance_highlight,
+                           'reflectance_detail_mean': L_reflectance_detail,
+                           'reflectance_decoder_mean': L_reflectance_decoder,
+                           'residual_mix_weight': residual_mix_weight,
+                           'residual_chroma_boost': L_residual_chroma_boost})
+            else:
+                residual_chroma_mean = torch.abs(residual_image_for_loss - residual_image_for_loss.mean(dim=0, keepdim=True)).mean()
+                wandb.log({'loss':loss, 'iteration':iteration,
+                           'illumination_mean': illumination_image.mean(),
+                           'sg_energy': L_sg_energy,
+                           'sg_lambda_mean': L_sg_sharpness,
+                           'reflectance_consistency': L_reflectance_consistency,
+                           'reflectance_edge_mean': L_reflectance_edge,
+                           'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                           'reflectance_contrast_mean': L_reflectance_contrast,
+                           'reflectance_highfreq_mean': L_reflectance_highfreq,
+                           'reflectance_highlight_mean': L_reflectance_highlight,
+                           'reflectance_detail_mean': L_reflectance_detail,
+                           'reflectance_decoder_mean': L_reflectance_decoder,
+                           'residual_mix_weight': residual_mix_weight,
+                           'residual_hardmask_coverage': residual_hardmask_coverage,
+                           'residual_error_mask_coverage': residual_error_mask_coverage,
+                           'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
+                           'residual_chroma_mean': residual_chroma_mean,
+                           'residual_chroma_boost': L_residual_chroma_boost,
+                           'residual_enabled': float(residual_active),
+                           'enhancement_guidance_weight': enhancement_guidance_weight,
+                           'enhancement_color_mean': L_enhanced_color,
+                           'enhancement_color_std': L_enhanced_color_std,
+                           'enhancement_green_bias': L_enhanced_green_bias,
+                           'enhancement_illumination_guidance': L_diff_illumination,
+                           'enhancement_reflectance_guidance': L_diff_reflectance})
             if (iteration - 1) % 600 == 0:
                 gt_image = torch.clamp(gt_image * enhance_ratio, 0.0, 1.0)
                 image = torch.clamp(image_tmp * enhance_ratio, 0.0, 1.0)
@@ -799,50 +748,50 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 else:
                     residual_image_vis = torch.zeros_like(residual_abs)
                 enhanced_image_pil = torchvision.transforms.ToPILImage()(enhanced_image)
+                refined_image_vis = refined_image_dict.get(int(viewpoint_cam.uid))
+                if refined_image_vis is None:
+                    # During warmup or missing-cache cases, keep the wandb key stable
+                    # and fall back to the currently loaded input image.
+                    refined_image_vis = gt_image.detach().cpu()
+                else:
+                    refined_image_vis = refined_image_vis.detach().cpu()
                 
 
-                if wandb is not None:
-                    wandb.log({'loss':loss, 'iteration':iteration,
-                            'gt_image':wandb.Image(torchvision.transforms.ToPILImage()(gt_image)),
-                            'image':wandb.Image(torchvision.transforms.ToPILImage()(image)),
-                            'depth':wandb.Image(1-minmax_normalize(depth_image)),
-                            'pseudo_depth_loss': pseudo_depth_loss,
-                            'pseudo_loss_weight': pseudo_loss_weight,
-                            'pseudo_render_depth_mean': pseudo_render_depth_mean,
-                            'pseudo_depth_valid': pseudo_depth_valid,
-                            'pseudo_view_enabled': pseudo_view_enabled,
-                            'pseudo_reproj_valid_coverage': pseudo_reproj_valid_coverage,
-                            'residual_image':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_vis)),
-                            'residual_image_raw':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_raw)),
-                            'residual_abs_mean_raw': residual_abs.mean(),
-                            'residual_abs_mean_used': residual_abs_used.mean(),
-                            'residual_abs_mean': residual_abs.mean(),
-                            'reflectance_edge_mean': L_reflectance_edge,
-                            'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
-                            'reflectance_contrast_mean': L_reflectance_contrast,
-                            'reflectance_highfreq_mean': L_reflectance_highfreq,
-                            'reflectance_detail_mean': L_reflectance_detail,
-                            'reflectance_decoder_mean': L_reflectance_decoder,
-                            'reflectance_highlight_mean': L_reflectance_highlight,
-                            'residual_hardmask_coverage': residual_hardmask_coverage,
-                            'residual_error_mask_coverage': residual_error_mask_coverage,
-                            'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
-                            'residual_chroma_mean': residual_chroma_mean,
-                            'residual_mix_weight': residual_mix_weight,
-                            'residual_chroma_boost': L_residual_chroma_boost,
-                            'enhancement_color_mean': L_enhanced_color,
-                            'enhancement_color_std': L_enhanced_color_std,
-                            'enhancement_green_bias': L_enhanced_green_bias,
-                            'enhancement_illumination_guidance': L_diff_illumination,
-                            'enhancement_reflectance_guidance': L_diff_reflectance,
-                            'illumination':wandb.Image(torchvision.transforms.ToPILImage()(illumination_image)),
-                            'reflectance':wandb.Image(torchvision.transforms.ToPILImage()(reflectance_image)),
-                            'depth_piror_image':wandb.Image(torchvision.transforms.ToPILImage()(depth_piror_norm)),
-                            'clear_image':wandb.Image(enhanced_image_pil),
-                            'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image)),
-                            'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image * reflectance_image)),
-                            'refined_image':wandb.Image(torchvision.transforms.ToPILImage()(refined_image_dict[viewpoint_cam.uid].cuda())),
-                    })
+                wandb.log({'loss':loss, 'iteration':iteration,
+                        'gt_image':wandb.Image(torchvision.transforms.ToPILImage()(gt_image)),
+                        'image':wandb.Image(torchvision.transforms.ToPILImage()(image)),
+                        'depth':wandb.Image(1-minmax_normalize(depth_image)),
+                        'residual_image':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_vis)),
+                        'residual_image_raw':wandb.Image(torchvision.transforms.ToPILImage()(residual_image_raw)),
+                        'residual_abs_mean_raw': residual_abs.mean(),
+                        'residual_abs_mean_used': residual_abs_used.mean(),
+                        'residual_abs_mean': residual_abs.mean(),
+                        'reflectance_edge_mean': L_reflectance_edge,
+                        'reflectance_edge_uplift_mean': L_reflectance_edge_uplift,
+                        'reflectance_contrast_mean': L_reflectance_contrast,
+                        'reflectance_highfreq_mean': L_reflectance_highfreq,
+                        'reflectance_detail_mean': L_reflectance_detail,
+                        'reflectance_decoder_mean': L_reflectance_decoder,
+                        'reflectance_highlight_mean': L_reflectance_highlight,
+                        'residual_hardmask_coverage': residual_hardmask_coverage,
+                        'residual_error_mask_coverage': residual_error_mask_coverage,
+                        'residual_highlight_mask_coverage': residual_highlight_mask_coverage,
+                        'residual_chroma_mean': residual_chroma_mean,
+                        'residual_mix_weight': residual_mix_weight,
+                        'residual_chroma_boost': L_residual_chroma_boost,
+                        'enhancement_color_mean': L_enhanced_color,
+                        'enhancement_color_std': L_enhanced_color_std,
+                        'enhancement_green_bias': L_enhanced_green_bias,
+                        'enhancement_illumination_guidance': L_diff_illumination,
+                        'enhancement_reflectance_guidance': L_diff_reflectance,
+                        'illumination':wandb.Image(torchvision.transforms.ToPILImage()(illumination_image)),
+                        'reflectance':wandb.Image(torchvision.transforms.ToPILImage()(reflectance_image)),
+                        'depth_piror_image':wandb.Image(torchvision.transforms.ToPILImage()(depth_piror_norm)),
+                        'clear_image':wandb.Image(enhanced_image_pil),
+                        'illumination_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image)),
+                        'image_enhanced':wandb.Image(torchvision.transforms.ToPILImage()(illumination_enhanced_image * reflectance_image)),
+                        'refined_image':wandb.Image(torchvision.transforms.ToPILImage()(refined_image_vis)),
+                })
 
             # debug
             if iteration % 600 == 0:
@@ -850,12 +799,6 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
                 print("illumination_image", illumination_image.mean())
                 print("sg_energy", L_sg_energy)
                 print("sg_lambda_mean", L_sg_sharpness)
-                print("pseudo_depth_loss", pseudo_depth_loss)
-                print("pseudo_loss_weight", pseudo_loss_weight)
-                print("pseudo_render_depth_mean", pseudo_render_depth_mean)
-                print("pseudo_depth_valid", pseudo_depth_valid)
-                print("pseudo_view_enabled", pseudo_view_enabled)
-                print("pseudo_reproj_valid_coverage", pseudo_reproj_valid_coverage)
                 print("residual_image_raw_mean", residual_image_raw.mean())
                 print("residual_abs_mean_raw", residual_abs.mean())
                 print("residual_abs_mean_used", residual_abs_used.mean())
@@ -886,9 +829,9 @@ def training(dataset, opt, pipe, dataset_name, testing_iterations, saving_iterat
 
             if iteration % 10 == 0:
                 if mode=="warmup" or not dataset.use_residual:
-                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_pseudo": f"{pseudo_depth_loss:.{5}f}", "pseudo_cov": f"{pseudo_reproj_valid_coverage:.{3}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
+                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
                 else:
-                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_illu": f"{L_illu:.{5}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_pseudo": f"{pseudo_depth_loss:.{5}f}", "pseudo_cov": f"{pseudo_reproj_valid_coverage:.{3}f}", "L_residual_reg": f"{L_residual_reg:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
+                    progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{4}f}","L1": f"{Ll1:.{4}f}", "L_illu": f"{L_illu:.{5}f}", "L_smooth": f"{L_smooth:.{5}f}","L_depth_similarity": f"{L_depth_similarity:.{5}f}", "L_residual_reg": f"{L_residual_reg:.{5}f}", "L_sg": f"{L_sg_energy:.{5}f}"})
                 progress_bar.update(10)
             
 

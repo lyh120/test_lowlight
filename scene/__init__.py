@@ -19,10 +19,9 @@ from utils.system_utils import searchForMaxIteration
 from scene.dataset_readers import sceneLoadTypeCallbacks
 from scene.gaussian_model import GaussianModel
 from utils.camera_utils import cameraList_from_camInfos, camera_to_JSON
-from scene.cameras import PseudoCamera
 import cv2
 from utils.visualize_utils import minmax_normalize, visualize_anchor
-from utils.pose_utils import build_local_pseudo_poses, load_pose
+from utils.pose_utils import load_pose
 
 
 try:
@@ -60,7 +59,6 @@ class Scene:
 
         self.train_cameras = {}
         self.test_cameras = {}
-        self.pseudo_cameras = {}
         print(os.path.join(args.source_path, "sparse"))
         if os.path.exists(os.path.join(args.source_path, "sparse")):
             scene_info = sceneLoadTypeCallbacks["Colmap"](args.source_path, args.images, args.eval, args.lod)
@@ -107,38 +105,6 @@ class Scene:
             for camera in self.test_cameras[resolution_scale]:
                 print(f'camera.image_name: {camera.image_name}')
 
-            pseudo_cams = []
-            if getattr(args, "use_pseudo_view_regularization", False):
-                if getattr(args, "pseudo_view_mode", "local") != "local":
-                    print(f"[WARN] Unsupported pseudo view mode {args.pseudo_view_mode}, falling back to local.")
-                pseudo_poses = build_local_pseudo_poses(
-                    self.train_cameras[resolution_scale],
-                    pool_size=getattr(args, "pseudo_view_pool_size", 0),
-                    interp_ratio_min=getattr(args, "pseudo_interp_ratio_min", 0.25),
-                    interp_ratio_max=getattr(args, "pseudo_interp_ratio_max", 0.75),
-                    trans_jitter=getattr(args, "pseudo_trans_jitter", 0.03),
-                    rot_jitter_deg=getattr(args, "pseudo_rot_jitter_deg", 3.0),
-                )
-                if self.train_cameras[resolution_scale]:
-                    ref_view = self.train_cameras[resolution_scale][0]
-                    for idx, pseudo_spec in enumerate(pseudo_poses):
-                        pose = pseudo_spec["w2c"]
-                        pseudo_cams.append(
-                            PseudoCamera(
-                                R=pose[:3, :3].T,
-                                T=pose[:3, 3],
-                                FoVx=ref_view.FoVx,
-                                FoVy=ref_view.FoVy,
-                                width=ref_view.image_width,
-                                height=ref_view.image_height,
-                                uid=int(pseudo_spec["source_uid"]),
-                                image_name=f"pseudo_{idx:05d}_src_{int(pseudo_spec['source_uid']):03d}",
-                                source_uid=int(pseudo_spec["source_uid"]),
-                                neighbor_uid=int(pseudo_spec["neighbor_uid"]),
-                            )
-                        )
-            self.pseudo_cameras[resolution_scale] = pseudo_cams
-
         if self.loaded_iter:
             self.gaussians.load_ply_sparse_gaussian(os.path.join(self.model_path,
                                                            "point_cloud",
@@ -171,9 +137,6 @@ class Scene:
 
     def getTestCameras(self, scale=1.0):
         return self.test_cameras[scale]
-
-    def getPseudoCameras(self, scale=1.0):
-        return self.pseudo_cameras.get(scale, [])
     
     def depth_piror_generator(self, source_path):
         depth_piror_dict = dict()

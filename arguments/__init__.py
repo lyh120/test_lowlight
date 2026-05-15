@@ -106,18 +106,11 @@ class ModelParams(ParamGroup):
         self.enhancement_color_reg = 0.06
         self.enhancement_color_std_reg = 0.02
         self.enhancement_green_bias_reg = 0.05
-        self.use_pseudo_view_regularization = True
-        self.pseudo_view_mode = "local"
-        self.pseudo_view_pool_size = 1024
-        self.pseudo_view_interval = 4
-        self.pseudo_start_iter = 1500
-        self.pseudo_end_iter = 12000
-        self.pseudo_depth_weight = 0.02
-        self.pseudo_depth_ramp_iters = 1000
-        self.pseudo_interp_ratio_min = 0.25
-        self.pseudo_interp_ratio_max = 0.75
-        self.pseudo_trans_jitter = 0.03
-        self.pseudo_rot_jitter_deg = 3.0
+        self.pseudo_gt_backend = "stable_sr"
+        self.pseudo_gt_name = "external"
+        self.pseudo_gt_script = ""
+        self.pseudo_gt_conda_env = ""
+        self.pseudo_gt_force_regenerate = False
         self.residual_hardmask_percentile = 0.8
         self.residual_higherror_percentile = 0.8
         self.residual_highlight_percentile = 0.9
@@ -258,18 +251,11 @@ def _backfill_model_compatibility(merged_dict):
         "enhancement_color_reg": 0.06,
         "enhancement_color_std_reg": 0.02,
         "enhancement_green_bias_reg": 0.05,
-        "use_pseudo_view_regularization": True,
-        "pseudo_view_mode": "local",
-        "pseudo_view_pool_size": 1024,
-        "pseudo_view_interval": 4,
-        "pseudo_start_iter": 1500,
-        "pseudo_end_iter": 12000,
-        "pseudo_depth_weight": 0.02,
-        "pseudo_depth_ramp_iters": 1000,
-        "pseudo_interp_ratio_min": 0.25,
-        "pseudo_interp_ratio_max": 0.75,
-        "pseudo_trans_jitter": 0.03,
-        "pseudo_rot_jitter_deg": 3.0,
+        "pseudo_gt_backend": "stable_sr",
+        "pseudo_gt_name": "external",
+        "pseudo_gt_script": "",
+        "pseudo_gt_conda_env": "",
+        "pseudo_gt_force_regenerate": False,
         "b0_lr": 0.001,
         "reflectance_offset_lr": 0.008,
         "reflectance_decoder_lr": 0.002,
